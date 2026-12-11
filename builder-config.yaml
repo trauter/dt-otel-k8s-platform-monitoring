@@ -22,10 +22,7 @@ processors:
   - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/processor/groupbyattrsprocessor v0.153.0
   - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/processor/filterprocessor v0.153.0
   - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/processor/cumulativetodeltaprocessor v0.153.0
-  - gomod: github.com/dynatrace-oss/dt-otelcol-k8s/processor/dtk8stopology v0.1.0
-    path: ./processor/dtk8stopology
-  - gomod: github.com/dynatrace-oss/dt-otelcol-k8s/processor/dtk8seventsprocessor v0.1.0
-    path: ./processor/dtk8seventsprocessor
+  - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/processor/logdedupprocessor v0.153.0
 
 connectors:
   - gomod: github.com/dynatrace-oss/dt-otelcol-k8s/connector/alertingengine v0.1.0

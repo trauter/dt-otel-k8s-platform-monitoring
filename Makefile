@@ -3,7 +3,7 @@ HOST_COLLECTOR_IMAGE ?= dt-otelcol-k8s-host:latest
 KIND_CLUSTER         ?= dt-otelcol-smoke
 KIND                 ?= $(HOME)/go/bin/kind
 OCB                  ?= $(HOME)/go/bin/builder
-EXT_VERSION          ?= 1.3.3
+EXT_VERSION          ?= 1.4.0
 EXT_ZIP              ?= dist/extension/custom.dt-k8s-otel-topology-$(EXT_VERSION).zip
 EXT_BUNDLE           ?= dist/extension/bundle-$(EXT_VERSION).zip
 EXT_CERTS            ?= extension/certs
@@ -116,9 +116,9 @@ smoke-test:
 	    'fetch metric.series, from:now()-10m | filter startsWith(metric.key, "k8s.") | summarize cnt=count(), by:{metric.key} | sort cnt desc | limit 5' \
 	    --context $(DT_CONTEXT) --plain
 	@echo ""
-	@echo "--- Smoke test 2: topology event log (KUBERNETES_OTEL_TOPO_SMOKE) ---"
+	@echo "--- Smoke test 2: topology entity events (entity.type), routed to logs:k8s-otel-logs ---"
 	dtctl query \
-	    'fetch logs, from:now()-10m | filter event.provider == "KUBERNETES_OTEL_TOPO_SMOKE" | fields timestamp, k8s.namespace.name, event.provider | limit 5' \
+	    'fetch logs, from:now()-10m | filter isNotNull(entity.type) | summarize cnt=count(), by:{entity.type, dt.openpipeline.pipelines}' \
 	    --context $(DT_CONTEXT) --plain
 
 ## Tear down the kind cluster entirely

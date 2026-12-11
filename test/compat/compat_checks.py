@@ -149,45 +149,61 @@ for etype in REQUIRED_ENTITIES:
     else:
         log_fail(f"{etype}  -- 0 nodes in Smartscape")
 
-# --- D. Topology event type coverage -----------------------------------------
-section("D. Topology event (KUBERNETES_OTEL_TOPO) type coverage")
+# --- D. Topology entity-event type coverage ----------------------------------
+# Unchanged objects are re-sent every 15 min (k8s_objects pull, k8s_cluster
+# resync), and logs arrive a few minutes late, so look back further than that.
+TOPO_LOOK = os.environ.get("TOPO_LOOKBACK", "25m")
+TOPO = f'fetch logs, from:now()-{TOPO_LOOK} | {FILT} | filter isNotNull(entity.type)'
+
+section("D. Topology entity events (OTel entity.type) coverage")
 
 TOPO_TYPES = field_values(
-    "k8s.topo.node.type",
-    f'fetch logs, from:now()-{LOOK} | filter event.provider == "KUBERNETES_OTEL_TOPO" '
-    f'| summarize cnt=count(), by:{{k8s.topo.node.type}}'
+    "entity.type",
+    f'{TOPO} | summarize cnt=count(), by:{{entity.type}}'
 )
 
 REQUIRED_TOPO = [
-    "K8S_CLUSTER", "K8S_NAMESPACE", "K8S_NODE", "K8S_POD",
-    "K8S_DEPLOYMENT", "K8S_DAEMONSET", "K8S_REPLICASET", "K8S_SERVICE",
-    "CONTAINER",
+    "k8s.namespace", "k8s.node", "k8s.pod", "k8s.deployment",
+    "k8s.daemonset", "k8s.replicaset", "k8s.service", "container",
 ]
 
 for ttype in REQUIRED_TOPO:
     if ttype in TOPO_TYPES:
-        log_pass(f"event type  {ttype}")
+        log_pass(f"entity.type  {ttype}")
     else:
-        log_fail(f"event type  {ttype}  -- no events in last {LOOK}")
+        log_fail(f"entity.type  {ttype}  -- no entity events in last {TOPO_LOOK}")
 
-# --- E. k8s.object on pod events ---------------------------------------------
-section("E. k8s.object payload on pod topology events")
-
-obj_total = count_result(
-    f'fetch logs, from:now()-{LOOK} | filter event.provider == "KUBERNETES_OTEL_TOPO" '
-    f'and k8s.topo.node.type == "K8S_POD" | summarize cnt=count()'
+routed = field_values(
+    "dt.openpipeline.pipelines",
+    f'{TOPO} | summarize cnt=count(), by:{{dt.openpipeline.pipelines}}'
 )
-obj_with = count_result(
-    f'fetch logs, from:now()-{LOOK} | filter event.provider == "KUBERNETES_OTEL_TOPO" '
-    f'and k8s.topo.node.type == "K8S_POD" | summarize cnt=countIf(isNotNull(k8s.object))'
+if routed and all("k8s-otel-logs" in str(r) for r in routed):
+    log_pass("entity events routed to logs:k8s-otel-logs")
+else:
+    log_fail(f"entity events not all routed to logs:k8s-otel-logs: {sorted(map(str, routed))}")
+
+# --- E. k8s.object on pod entity state events --------------------------------
+section("E. k8s.object payload on pod entity state events")
+
+# State events carry a description (mapped to k8s.pod.name); deletes carry only the ID.
+POD_STATE = f'{TOPO} | filter entity.type == "k8s.pod" and isNotNull(k8s.pod.name)'
+obj_total = count_result(f'{POD_STATE} | summarize cnt=count()')
+obj_with = count_result(f'{POD_STATE} | summarize cnt=countIf(isNotNull(k8s.object))')
+obj_managed = count_result(
+    f'{POD_STATE} | summarize cnt=countIf(contains(k8s.object, "managedFields"))'
 )
 
 if obj_with > 0 and obj_with == obj_total:
-    log_pass(f"k8s.object present on all {obj_with}/{obj_total} pod events")
+    log_pass(f"k8s.object present on all {obj_with}/{obj_total} pod state events")
 elif obj_with > 0:
-    log_warn(f"k8s.object present on {obj_with}/{obj_total} pod events (partial)")
+    log_warn(f"k8s.object present on {obj_with}/{obj_total} pod state events (partial)")
 else:
-    log_fail("k8s.object missing from pod topology events")
+    log_fail("k8s.object missing from pod state events")
+
+if obj_with > 0 and obj_managed == 0:
+    log_pass("k8s.object has no managedFields")
+elif obj_managed > 0:
+    log_fail(f"k8s.object still carries managedFields on {obj_managed} pod state events")
 
 # --- F. Known gaps (informational) -------------------------------------------
 section("F. Known gaps (deferred — informational)")
@@ -199,7 +215,8 @@ GAPS = [
     "dt.kubernetes.events (count metric) -- KubernetesLogEvents port deferred post-E",
     "KUBERNETES_EVENT / KUBERNETES_INFERRED_EVENT / KUBERNETES_ANOMALY_DETECTION -- deferred post-E",
     "K8S_STATEFULSET / K8S_JOB / K8S_CRONJOB -- receiver supports them; no objects in test cluster",
-    "K8S_* Smartscape types are extension-owned (custom:dt-k8s-otel-topology), not the platform-native OTLP entity signal",
+    "K8S_* nodes come from the extension mapping OTel entity events on gen2 /api/v2/otlp; the built-in mapping (gen3 /otlp/v1/logs) is pending",
+    "Init containers have no CONTAINER node -- k8s_cluster entity events cover spec containers only",
     "CPU in cores (OTel) vs millicores (legacy); Sum[monotonic] counters require rate() in DQL",
 ]
 for g in GAPS:
