@@ -49,10 +49,10 @@ no `CONTAINER` nodes (checked on a kind cluster that ran only this collector).
   `container.id`. The Smartscape ID hashes the pod UID and container name, so
   the delete cannot be mapped. The node ends when state events stop refreshing
   it.
-- **Warm-up gap.** Pods that `k8sattributes` has not synced yet when the first
-  pull runs carry no owner names. They get them on their next change or the
-  next 15 m pull. `wait_for_metadata: true` on `k8sattributes` would close the
-  gap (not enabled).
+- **Workload names can be missing for a moment** (the cache covered this):
+  for a brand-new pod until its next update, usually milliseconds later, and
+  after a collector start possibly until the next 15 m pull. Details and the
+  `wait_for_metadata` option are in `docs/ARCHITECTURE.md`, Known gaps.
 
 **Alternative not taken:** building container nodes from `k8s.container.*`
 metrics. That needs an extension metrics pipeline again, and it has the same
@@ -136,20 +136,6 @@ Tested on GKE 1.36 with a pod that OOM-killed itself 6 times (2026-12-11):
 | `k8s_cluster` resource attribute `k8s.container.status.last_terminated_reason` (disabled by default) | **Works.** Empty until the first kill, then `OOMKilled`, while `k8s.container.restarts` rises. `container.id` is also a dimension, so every restart starts a new series: a DT-side alert must aggregate per container (pod UID + container name) and must not gap-fill the `OOMKilled` series with 0, or data gaps look like kills. |
 | cAdvisor `container_oom_events_total` (via `prometheus/cadvisor`) | **Does not work.** Stayed 0 on every series, per container and per pod. |
 | OTTL on pod watch records | **Not recommended.** No loop over `containerStatuses[]`, so one event per pod without a container name, and it re-fires like the old processor. |
-
----
-
-## Capability tiers
-
-| Capability | Stock only | + custom processors |
-|---|---|---|
-| Cluster / namespace / node / workload / service / pod entities, edges, `k8s.object` | ✅ OTTL + `k8sattributes` + OpenPipeline | ✅ same |
-| Pod → top-level workload edges (RS→Deployment, Job→CronJob) | ✅ `k8sattributes` | ✅ same |
-| Container nodes with image and edges | ✅ `k8s_cluster` entity events, minus init containers | ✅ same (`dtk8stopology` removed) |
-| Workload dims during `k8sattributes` warm-up | ⚠️ gap until the next change or 15 m pull | ⚠️ same (cache removed with `dtk8stopology`) |
-| K8s Events → `KUBERNETES_EVENT` Davis records | ✅ `transform/k8sevents` + `filter/k8sevents` | ✅ same |
-| Event volume cap | ✅ `log_dedup` per key, no cluster cap | ✅ same (`dtk8seventsprocessor` removed) |
-| OOM-kill events | ❌ dropped on purpose (see section 2 if wanted again) | ❌ same |
 
 ---
 

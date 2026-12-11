@@ -51,7 +51,7 @@ flowchart TB
         end
 
         subgraph DS["dt-otelcol-agent (DaemonSet)"]
-            R4["kubeletstats → transform/static_pod_uid →<br/>k8sattributes / hostmetrics"]
+            R4["kubeletstats → transform/static_pod_uid → k8sattributes<br/>+ prometheus/cadvisor (CPU throttling)"]
         end
     end
 
@@ -66,7 +66,7 @@ flowchart TB
         end
 
         subgraph PIPE["OpenPipeline — bundled in the extension"]
-            PL["k8s-otel-logs<br/>10 entity processors<br/>+ kubernetes.events counter"]
+            PL["k8s-otel-logs<br/>entity-event mapping → 10 node types<br/>+ kubernetes.events counter"]
         end
 
         subgraph BUILTIN["OpenPipeline — built-in"]
@@ -94,6 +94,34 @@ flowchart TB
 Metrics need no extension pipeline: DT's built-in OTel metrics enrichment
 attaches `dt.smartscape.*` IDs to k8s metric data points on its own. The logs
 ingest source is deliberately not shipped (see the Known issue above).
+
+Not shown: the `alertingengine` connector turns `k8s_cluster` metrics into
+`KUBERNETES_ANOMALY_DETECTION` log records (`logs/alerts`). Those records are
+not routed yet (see Known gaps).
+
+## Topology as OTel entity events
+
+Topology leaves the collector as
+[OTel entity events](https://opentelemetry.io/docs/specs/otel/entities/entity-events/),
+built from stock components only:
+
+- Event name `entity.state` or `entity.delete`; attributes `entity.type`
+  (`k8s.<kind>`, `container`), `entity.id` (`{"k8s.<kind>.uid": …}`, containers
+  `{"container.id": …}`), `entity.description` (names, pod phase and node, owner
+  names, and `k8s.object`, the full object without `managedFields`), and
+  `entity.report.interval` = 900 s.
+- `k8s_objects/entities_watch` sends every change, deletes included.
+  `k8s_objects/entities_pull` re-sends every object every 15 min so unchanged
+  nodes stay alive. Both cover namespaces, nodes, pods, services and the four
+  workload kinds.
+- Containers come from `k8s_cluster`'s built-in entity events, because OTTL
+  cannot fan one pod record out into N container records.
+  `transform/entity_events` renames them to the format above.
+- `/api/v2/otlp/v1/logs` stores map attributes as JSON strings and drops the
+  event name. The pipeline's `map-otel-entity-events` step parses them onto the
+  flat `k8s.*` fields the extractors read; a record with `entity.description`
+  is a state event. This stands in for the platform's own mapping on the newer
+  `/otlp/v1/logs` endpoint.
 
 ## Logs routing
 
@@ -192,9 +220,8 @@ fields, so the processing stage adds constants for the hash:
 These fields are ID inputs only. They stay on stored entity-event records, because
 the storage stage allows only `bucketAssignment`/`noStorage`.
 
-Pod, container and ReplicaSet edges match the ActiveGate model. Known gaps: no
-Job/CronJob/ConfigMap/Secret/PVC entities, so the pod edges to them are missing;
-no CONTAINER nodes for init containers (see `docs/CUSTOM_PROCESSORS.md`).
+Pod, container and ReplicaSet edges match the ActiveGate model, except for the
+entities listed under Known gaps.
 
 Static pods (e.g. `kube-proxy`) need a fix on the metrics side as well: `kubeletstats`
 reports them under the kubelet's config-hash UID, not the mirror pod's API UID,
@@ -219,3 +246,77 @@ full serialized API object) is extracted for every type except `CONTAINER` and
 `groupbyattrs/pod` before `k8sattributes` is load-bearing: `k8s_objects` pull
 mode batches every pod in a namespace into one `ResourceLogs`, so without the
 split all pods in a namespace inherit the last pod's workload metadata.
+
+## Known gaps
+
+Checked on a GKE test cluster, 2026-12-11.
+
+### Topology
+
+- **Init containers get no CONTAINER node.** `k8s_cluster` emits entity events
+  for `spec.containers` only (25 of 150 container nodes on the test cluster
+  were init containers). Closing this needs a fan-out over the pod spec, which
+  OTTL can't do.
+- **Containers that have not started** have no `container.id`, so
+  `filter/container_entities` drops them until they start.
+- **Digest-referenced images** show as `k8s.container.image = sha256:<digest>`,
+  because `k8s_cluster` parses the status image, not the spec.
+- **Deletes don't end nodes.** `entity.delete` events are stored, but no
+  extractor acts on them; Smartscape retires a node some time after its updates
+  stop (delay not measured). A container delete carries only `container.id`,
+  so it can't even be mapped to the node ID, which hashes pod UID and container
+  name.
+- **Workload names can be missing for a moment.** `k8sattributes` looks each pod
+  up in its own informer cache. A record that gets there before the pod does
+  carries no owner names, so the pod or container has no `k8s.workload.*` and
+  no pod → workload edge until the pod's next record. Two cases:
+  - *New pods:* our watch and the `k8sattributes` informer receive the same
+    ADDED event independently. Seen once in ~370 pod records over an hour; the
+    pod's next update, 36 ms later, had the workload.
+  - *Collector start:* the pull runs at once. If `k8sattributes` hasn't listed
+    all pods yet, every pod in that pull lacks owner names until it changes or
+    the next pull, up to 15 min. Not seen on the test cluster; more likely on
+    large clusters. `wait_for_metadata: true` on `k8sattributes` blocks start-up
+    until the cache is synced (timeout `wait_for_metadata_timeout`, default
+    10 s, after which the collector exits and restarts). It fixes this case
+    only. Not enabled.
+- **No Job, CronJob, ConfigMap, Secret, PV/PVC or CRD entities,** so pods of
+  Jobs have no `is_part_of` edge to a Job node. Static pods (e.g. `kube-proxy`)
+  have no workload by design: their owner is the Node.
+- **No `entity.relationships`.** Edges are derived in the pipeline from
+  description fields.
+- **The mapping lives in this extension.** Drop `map-otel-entity-events` once
+  the platform maps entity events itself on `/otlp/v1/logs`.
+
+### Events and alerts
+
+- **K8s events are log records** (`logs:k8s-otel-logs`) plus the
+  `kubernetes.events` counter metric, not Davis events. The `KUBERNETES_EVENT`
+  records in the `events` table come from Dynatrace's own Kubernetes
+  monitoring.
+- **`log_dedup` limits:** no cluster-wide cap, records arrive up to 5 min late,
+  each record shows the first update of its interval, and the processor is
+  alpha. See `docs/CUSTOM_PROCESSORS.md`.
+- **No OOM-kill events** (dropped on purpose; options are in
+  `docs/CUSTOM_PROCESSORS.md`).
+- **Anomaly records land in `logs:default`.** `logs/alerts` doesn't run
+  `transform/openpipeline_source_logs`, so the routing rule never matches its
+  `KUBERNETES_ANOMALY_DETECTION` records (28 in 7 days on the test tenant).
+  They aren't Davis events either: the logs pipeline has no Davis event step.
+
+### Metrics
+
+- No OTel equivalent for `dt.kubernetes.cluster.readyz`, workload conditions,
+  or `dt.kubernetes.pod.containers_desired`.
+- Entity types, metric keys and units differ from Dynatrace's own Kubernetes
+  monitoring: CPU is in cores rather than millicores, and monotonic sums need
+  `rate()`.
+
+### Deployment
+
+- **Logs need a separately applied routing rule** that references the pipeline
+  by `objectId` (see the Known issue at the top).
+- **Two tokens:** a classic API token for metrics, a platform token for logs
+  (`docs/TOKEN_WORKAROUND.md`).
+- **One replica:** cluster-scoped collection pauses while the `dt-otelcol`
+  Deployment restarts.

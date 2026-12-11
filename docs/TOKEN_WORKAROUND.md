@@ -7,10 +7,7 @@ The collector uses two different tokens for the two OTLP signals:
 | Signal | Token type | Token prefix | Auth header |
 |--------|-----------|-------------|-------------|
 | Metrics (`/api/v2/otlp/v1/metrics`) | Classic API token (`dt0c01`) | `dt0c01.XXXX…` | `Api-Token` |
-| Logs (`/api/v2/otlp/v1/logs`) | *(currently broken with api token — was verified via platform token `dt0s16.XXXX…`)* | — | — |
-
-In the live kind deployment only the metrics token is configured; the logs endpoint is 403ing since the rollout.
-Smoke test 2 was verified before the token swap, when the platform token was in place.
+| Logs (`/api/v2/otlp/v1/logs`) | Platform token (`dt0s16`), env `DT_PLATFORM_TOKEN` | `dt0s16.XXXX…` | `Api-Token` |
 
 ## Root cause
 
