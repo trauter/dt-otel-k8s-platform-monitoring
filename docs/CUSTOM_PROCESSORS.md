@@ -135,10 +135,16 @@ Differences from the old throttle: there is no cluster-wide cap (a storm across
 many distinct objects still emits one record per object per interval), records
 are delayed by up to one interval, and the processor is alpha.
 
-`KUBERNETES_EVENT` records land in the **`events`** table as `DAVIS_EVENT`, not
-in `logs`. On a busy test cluster, 60 minutes of stored events would have
-shrunk from 572 to 244 records with this key and interval (estimate from stored
-events, 2026-12-11). Quiet clusters barely change.
+The collector's `KUBERNETES_EVENT` records land in **`logs`**
+(`logs:k8s-otel-logs`). The `KUBERNETES_EVENT` records in the `events` table come
+from Dynatrace's own Kubernetes monitoring (`dt.openpipeline.source ==
+"kubernetes_event"`), not from this collector. Because the dedup flushes on its
+interval, a record's `timestamp` is the flush time; `first_observed_timestamp`
+and `event.start` carry when it happened.
+
+Measured on kind (2026-12-11, crash-looping test pod): 49 event updates in
+10 minutes arrived as 10 records, e.g. one BackOff record with
+`log_count = 13` per interval.
 
 ### If OOM-kill signals are wanted again
 
