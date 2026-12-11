@@ -9,8 +9,7 @@ A custom OpenTelemetry Collector distribution for Kubernetes observability on Dy
 | Cluster / namespace / node / workload / pod / service entities + edges | ✅ | ✅ |
 | Pod → top-level workload resolution (RS→Deployment, Job→CronJob) | ✅ | ✅ |
 | Container entities (minimal node) | ✅ | ✅ + `k8s.container.image` |
-| K8s Events → `KUBERNETES_EVENT` Davis records | ✅ | ✅ + per-entity/cluster throttle |
-| OOM-kill → `KUBERNETES_INFERRED_EVENT` | ❌ | ✅ |
+| K8s Events → `KUBERNETES_EVENT` Davis records, repeats batched per 5 min (`log_dedup`) | ✅ | ✅ |
 | K8s anomaly detection → Davis events | ✅ alertingengine connector | ✅ same |
 | OTel Host Monitoring (`dt.entity.otel:host` + `:process` + journald logs) | ✅ | ✅ |
 
@@ -21,7 +20,6 @@ The stock-only path is a shippable product; the DT processors are optional addit
 | Component | Type | Purpose |
 |---|---|---|
 | `dtk8stopology` | custom processor | Fan out one K8S_POD topology record into N CONTAINER records with `k8s.container.image` |
-| `dtk8seventsprocessor` | custom processor | Per-entity/cluster hourly throttle + OOM-kill inferred event fan-out |
 | `alertingengine` | custom connector | Metric anomaly detection → Davis events (`KUBERNETES_ANOMALY_DETECTION`) |
 
 See [docs/CUSTOM_PROCESSORS.md](docs/CUSTOM_PROCESSORS.md) for full rationale.
@@ -121,7 +119,6 @@ the generic OTLP endpoint.
 
 ```sh
 # Unit tests for custom processors
-go test ./processor/dtk8seventsprocessor/...
 go test ./processor/dtk8stopology/...
 
 # Compatibility checks (requires dtctl and a live cluster)
