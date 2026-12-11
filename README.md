@@ -73,6 +73,10 @@ make deploy-kind
 | `config/host.yaml` | OTel collector config — hostmetrics (10s/5m/1h scrapers) + journald (DaemonSet, runs as root) |
 | `builder-config.yaml` | OCB manifest listing all receiver/processor/exporter/connector components |
 
+`deploy/k8s/configmap*.yaml` are generated from `config/*.yaml`. Edit the files in
+`config/` and run `make configmaps` (`make deploy` does this too). Don't edit the
+ConfigMaps by hand.
+
 ### Host monitoring
 
 The `dt-otelcol-host` DaemonSet runs alongside `dt-otelcol-agent` and feeds the

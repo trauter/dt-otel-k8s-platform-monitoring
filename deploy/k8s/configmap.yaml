@@ -1,3 +1,4 @@
+# Generated from config/deployment.yaml by `make configmaps`. Do not edit: change the source and regenerate.
 apiVersion: v1
 kind: ConfigMap
 metadata:
