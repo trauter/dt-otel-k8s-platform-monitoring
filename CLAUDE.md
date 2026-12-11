@@ -63,9 +63,9 @@ If entity properties are wrong (e.g. workload.name shows a different service), i
 - Image: `<your-registry>/dt-otelcol-k8s:<git-sha>`
 - Push: `docker push <your-registry>/dt-otelcol-k8s:<sha>`
 - Deploy: `make deploy K8S_CLUSTER_NAME=... K8S_CLUSTER_UID=... DT_ENDPOINT=https://<tenant>.live.dynatrace.com/api/v2/otlp COLLECTOR_IMAGE=<your-registry>/dt-otelcol-k8s:<sha> KUBECTL_FLAGS=--context <your-context>`
-- Kind deploy: `make deploy-kind DT_ENDPOINT=...`
+- Kind deploy (optional, for an isolated spike only): `make deploy-kind DT_ENDPOINT=...`
 - Rollout check: `kubectl rollout status deployment/dt-otelcol daemonset/dt-otelcol-agent -n dt-otelcol`
-- Always deploy to **both** your real cluster context and the local `kind-dt-otelcol-smoke` cluster.
+- Deploy to and verify on your real cluster context only. A kind cluster is not needed.
 
 ## 5. OpenPipeline
 
