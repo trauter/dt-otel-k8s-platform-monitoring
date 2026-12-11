@@ -45,11 +45,11 @@ smartscapeNodes K8S_POD   -- or CONTAINER etc.
 | filter id == "<entity-id>"
 | fields id, name, k8s.workload.name, k8s.workload.kind, k8s.namespace.name, k8s.container.name
 ```
-If entity properties are wrong (e.g. workload.name shows a different service), it means the topology pipeline's k8sattributes enrichment is affected by the namespace-batch shared-resource bug — the entity properties will then pollute DQL queries that use entity-enriched dimensions.
+If entity properties are wrong (e.g. workload.name shows a different service), it means the entity pipeline's k8sattributes enrichment is affected by the namespace-batch shared-resource bug — the entity properties will then pollute DQL queries that use entity-enriched dimensions.
 
 ## 3. ~~Known issue: k8sattributes namespace-batch bug~~ (RESOLVED)
 
-**Status:** Fixed. `groupbyattrs/pod` processor inserted before `k8sattributes` in the topology pipeline.
+**Status:** Fixed. `groupbyattrs/pod` processor inserted before `k8sattributes` in the topology pipeline (now `logs/entities`, where it still does the same job for pod and container entity events).
 
 **Was:** `k8sobjects` pull mode and `k8s_cluster` receiver group all pods from the same namespace into one shared `ResourceLogs`. `transform/topology` wrote per-pod attributes (like `k8s.pod.uid`) to the *shared* resource, overwriting previous values. `k8sattributes` then read only the last-written pod UID and applied that pod's workload metadata to all records in the batch — resulting in every pod entity having the same wrong `k8s.workload.name`.
 
@@ -84,7 +84,32 @@ together — DT rejects a re-upload of an existing version.
 
 | File | `customId` | Scope |
 |---|---|---|
-| `logs.pipeline.json` | `k8s-otel-logs` | topology entity extraction (10 types) + `kubernetes.events` counter |
+| `logs.pipeline.json` | `k8s-otel-logs` | OTel entity-event mapping + Smartscape extraction (10 types) + `kubernetes.events` counter |
+
+### Topology = OTel entity events
+
+The collector sends topology as [OTel entity events](https://opentelemetry.io/docs/specs/otel/entities/entity-events/)
+(`logs/entities`, stock components only — the custom `dtk8stopology` processor is gone):
+
+* EventName `entity.state` / `entity.delete`; attributes `entity.type` (`k8s.<kind>`,
+  `container`), `entity.id` (`{k8s.<kind>.uid: …}`, containers `{container.id: …}`),
+  `entity.description` (names, pod phase/node, owner names, `k8s.object` = full
+  object JSON without `managedFields`), `entity.report.interval` = 900.
+* Sources: `k8s_objects` watch (changes; DELETED → `entity.delete`) + 15m pull
+  (refresh) for namespaces/nodes/pods/services/workloads; `k8s_cluster`'s built-in
+  entity events for **containers only** (OTTL can't fan a pod out into containers,
+  and DT's built-in metrics enrichment creates no CONTAINER or K8S_POD nodes — it
+  only attaches IDs). No init containers; digest-referenced images show as
+  `sha256:<id>`.
+* gen2 `/api/v2/otlp/v1/logs` stores map attributes as **JSON strings** and **drops
+  EventName**. `map-otel-entity-events` (processing) parses them onto the flat
+  `k8s.*` fields the extractors read; a state event is one with
+  `entity.description`, a delete carries type + id only. It stands in for the
+  platform's built-in mapping planned for the gen3 `/otlp/v1/logs` endpoint.
+* Each `extract-*` processor only writes a node from records of its own
+  `entity.type`; records of other types use the `ref-*` twin (`extractNode:
+  false`) just to compute the ID for their edges. Without that gate, pod records
+  overwrote Deployment/Node fields (their `k8s.object` held a Pod).
 
 ### Metrics: no extension pipeline
 
@@ -139,7 +164,7 @@ silently never matches.
 
 To diagnose routing, read `dt.openpipeline.pipelines` off an ingested record:
 ```dql
-fetch logs, from:now()-5m | filter event.provider == "KUBERNETES_OTEL_TOPO"
+fetch logs, from:now()-5m | filter isNotNull(entity.type)
 | summarize cnt=count(), by:{dt.openpipeline.pipelines}
 ```
 `logs:k8s-otel-logs` means the rule is working; `logs:default` means it is not.

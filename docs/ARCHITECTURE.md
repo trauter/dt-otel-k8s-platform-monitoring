@@ -41,12 +41,12 @@ flowchart TB
         API["Kubernetes API"]
 
         subgraph DEP["dt-otelcol (Deployment, 1x)"]
-            R1["k8s_cluster<br/>metrics, 60s"]
-            R2["k8s_objects/topology<br/>pull, 120s"]
+            R1["k8s_cluster<br/>metrics, 60s +<br/>container entity events"]
+            R2["k8s_objects/entities_watch + _pull<br/>watch + pull, 15m"]
             R3["k8s_objects/events<br/>watch"]
 
             P1["transform/workload_dims"]
-            P2["transform/topology → groupbyattrs/pod →<br/>k8sattributes → dtk8stopology →<br/>transform/openpipeline_source_logs"]
+            P2["filter/container_entities → transform/entity_events →<br/>groupbyattrs/pod → k8sattributes → transform/entity_workload →<br/>transform/openpipeline_source_logs<br/>(OTel entity events)"]
             P3["transform/k8sevents → dtk8seventsprocessor →<br/>transform/openpipeline_source_logs"]
         end
 
@@ -124,7 +124,7 @@ get wrong.
 
 To check which path a record took:
 ```dql
-fetch logs, from:now()-5m | filter event.provider == "KUBERNETES_OTEL_TOPO"
+fetch logs, from:now()-5m | filter isNotNull(entity.type)
 | summarize cnt=count(), by:{dt.openpipeline.pipelines}
 ```
 `logs:k8s-otel-logs` means the workaround is working; `logs:default` means it is
@@ -171,6 +171,12 @@ don't exist:
 Workload IDs hash the record's `k8s.workload.kind` and `k8s.workload.name`, so
 each workload processor matches only `k8s.workload.kind == "<type>"`.
 
+Each `extract-*` processor writes a node only from records of its own
+`entity.type`. Records of other types go through its `ref-*` twin
+(`extractNode: false`), which only computes the ID their edges need. Without
+that gate, pod records overwrote the Deployment and Node fields with a Pod
+object.
+
 Some records also need the ID of an *owner* of a different kind, for an
 `is_part_of` edge. A deployment-owned pod or container record has kind
 `deployment` but needs its ReplicaSet's ID. A ReplicaSet record (whose
@@ -183,11 +189,12 @@ fields, so the processing stage adds constants for the hash:
 | `k8s_otel.replicaset_kind = "replicaset"` | `k8s.replicaset.name` set, kind ≠ replicaset | `enrich-k8s-replicaset-owner` |
 | `k8s_otel.deployment_kind = "deployment"` | `k8s.deployment.name` set, kind ≠ deployment | `enrich-k8s-deployment-owner` |
 
-These fields are ID inputs only. They stay on stored topology records, because
+These fields are ID inputs only. They stay on stored entity-event records, because
 the storage stage allows only `bucketAssignment`/`noStorage`.
 
-Pod, container and ReplicaSet edges match the ActiveGate model. Known gap: no
-Job/CronJob/ConfigMap/Secret/PVC entities, so the pod edges to them are missing.
+Pod, container and ReplicaSet edges match the ActiveGate model. Known gaps: no
+Job/CronJob/ConfigMap/Secret/PVC entities, so the pod edges to them are missing;
+no CONTAINER nodes for init containers (see `docs/CUSTOM_PROCESSORS.md`).
 
 Static pods (e.g. `kube-proxy`) need a fix on the metrics side as well: `kubeletstats`
 reports them under the kubelet's config-hash UID, not the mirror pod's API UID,
@@ -202,7 +209,8 @@ full serialized API object) is extracted for every type except `CONTAINER` and
 ## Deployment shape
 
 - **Deployment (1 replica)** — cluster-scoped collection: `k8s_cluster` metrics,
-  topology pull, event watch. Single instance to avoid duplicate topology.
+  entity events (k8s_objects watch + 15m pull, k8s_cluster containers), event
+  watch. Single instance to avoid duplicate topology.
 - **DaemonSet** — per-node `kubeletstats`; a second DaemonSet handles host
   metrics.
 - **Two tokens** — metrics use a classic API token, logs a platform token

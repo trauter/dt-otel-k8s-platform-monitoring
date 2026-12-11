@@ -1,10 +1,10 @@
 # Custom Processors
 
-Two custom OTel processors ship with this collector, alongside one custom
-connector (`alertingengine`, see the README). The stock-OTel pipelines still run
-without the processors, but each processor adds data that no stock component
-produces. This page lists what each one adds, what is lost without it, and the
-stock alternatives checked so far.
+This page covers the custom OTel processors this collector shipped, alongside
+the custom connector `alertingengine` (see the README): what each one adds or
+added, what is lost without it, and the stock alternatives checked so far.
+`dtk8stopology` has been replaced by OTel entity events from stock components
+(section 1).
 
 ---
 
@@ -12,71 +12,50 @@ stock alternatives checked so far.
 
 | Processor | Pipeline | Adds | Lost without it | Stock alternative |
 |---|---|---|---|---|
-| `dtk8stopology` | `logs/topology` | One CONTAINER record per container, with image | Container nodes, their image and their edges | Build container nodes from container metrics (covers all but init containers) |
+| ~~`dtk8stopology`~~ (removed in 1.4.0) | `logs/topology` | One CONTAINER record per container, with image | Init-container nodes; spec image string for digest-referenced images | **In use:** `k8s_cluster` container entity events in `logs/entities` |
 | `dtk8seventsprocessor` | `logs/events` | Event throttle; OOM-kill events | Cap on K8s event volume; all OOM-kill events | `log_dedup` for events; OOM metric + DT-side alert |
 
 ---
 
-## 1. `dtk8stopology` (`logs/topology` pipeline)
+## 1. `dtk8stopology` (removed in 1.4.0): replaced by OTel entity events
 
-**What it does:**
+Topology now leaves the collector as OTel entity events built from stock
+components only (`logs/entities`, see `docs/ARCHITECTURE.md`). What the
+processor did, and what does that job now:
 
-1. **Container fan-out.** For each `K8S_POD` record it emits one `CONTAINER`
-   record per `spec.containers[]` and `spec.initContainers[]` entry, carrying
-   `k8s.container.name`, `k8s.container.image` (the spec string), pod UID and
-   name, namespace, node, workload name and kind, and cluster UID.
-2. **Workload-dims cache.** It remembers each pod's `k8s.workload.name/.kind`
-   and fills them in when `k8sattributes` misses a pod during informer warm-up.
-3. **Cluster record.** It emits one `K8S_CLUSTER` record per batch.
+| It did | Now |
+|---|---|
+| **Container fan-out:** one `CONTAINER` record per `spec.containers[]` and `spec.initContainers[]` entry, with the spec image string | `k8s_cluster`'s built-in container entity events. `filter/container_entities` keeps only those; `transform/entity_events` renames them to the spec format. |
+| **Workload-dims cache** for pods `k8sattributes` missed during informer warm-up | Dropped. See the gap below. |
+| **Cluster record,** one per batch | Dropped. `extract-k8s-cluster` fires on every record that carries `k8s.cluster.uid`. |
 
-**Why not stock OTTL:** OTTL cannot turn one input record into N output records.
+**Why `k8s_cluster` and not OTTL:** OTTL cannot turn one pod record into N
+container records. DT's built-in metrics enrichment does not fill the gap
+either: it puts `dt.smartscape.container` IDs on container metrics but creates
+no `CONTAINER` nodes (checked on a kind cluster that ran only this collector).
 
-**Lost without it:**
+**Lost compared with the fan-out:**
 
-- *Fan-out:* the logs pipeline's `extract-container` matcher requires
-  `k8s.container.name`, and only the fanned-out records carry it. The topology
-  pipeline would create no CONTAINER nodes, no `k8s.container.image`, and no
-  container → pod / namespace / node / workload / ReplicaSet edges. Nothing else
-  creates container nodes since extension 1.3.0 removed the metrics pipelines.
-- *Cache:* for about one pull cycle (120 s) after a collector restart, some pods
-  lack workload dims and their pod → workload edge.
-- *Cluster record:* nothing. Every topology record carries `k8s.cluster.uid`,
-  and `extract-k8s-cluster` fires on any of them.
+- **Init containers.** `k8s_cluster` reports only `spec.containers`. On a GKE
+  test cluster, 25 of 150 container nodes were init containers
+  (`token-broker-adc-init`, `config-init`, `csi-init`, …).
+- **Containers that have not started** have no `container.id` yet.
+  `filter/container_entities` drops them until they start.
+- **Digest-referenced images.** The receiver parses the *status* image, so
+  `kube-dns` shows `k8s.container.image = sha256:<digest>` instead of the spec
+  image string.
+- **Container deletes.** A `k8s_cluster` delete event carries only
+  `container.id`. The Smartscape ID hashes the pod UID and container name, so
+  the delete cannot be mapped. The node ends when state events stop refreshing
+  it.
+- **Warm-up gap.** Pods that `k8sattributes` has not synced yet when the first
+  pull runs carry no owner names. They get them on their next change or the
+  next 15 m pull. `wait_for_metadata: true` on `k8sattributes` would close the
+  gap (not enabled).
 
-### Stock alternative: container nodes from container metrics
-
-The `k8s_cluster` receiver's `k8s.container.*` metrics already carry what a
-container node needs. Checked on a GKE 1.36 test cluster (2026-12-11):
-
-| Field / edge | On `k8s.container.*` metrics? | Notes |
-|---|---|---|
-| ID inputs: `k8s.cluster.uid`, `k8s.pod.uid`, `k8s.container.name` | ✅ | DT's built-in enrichment already sets `dt.smartscape.container` |
-| Namespace, pod name, node, workload name/kind | ✅ | Workload dims from `k8sattributes` + `transform/workload_dims` |
-| `container.id` | ✅ | Not on topology container nodes today |
-| Image | `container.image.name` + `container.image.tag` | Split into two fields; see the digest caveat below |
-| Edges to pod, namespace, node, deployment | ✅ | Built-in enrichment sets the target `dt.smartscape.*` IDs |
-| Edge to ReplicaSet | ⚠️ | `dt.smartscape.k8s_replicaset` is null, but `k8s.replicaset.name` is present, so the existing `k8s_otel.replicaset_kind` helper works |
-
-**Missing or worse than the fan-out:**
-
-- **Init containers.** The receiver only reports `spec.containers`. On the test
-  cluster, 25 of 150 container nodes had no container metric, most of them init
-  containers (`token-broker-adc-init`, `config-init`, `csi-init`, …).
-- **Containers not yet started** that also have no requests or limits produce
-  no metric, so they get no node until they start.
-- **Digest-referenced images.** The receiver parses the *status* image. For
-  `kube-dns` this gave `container.image.name = "sha256"` and the digest as the
-  tag. `k8sattributes` parses `spec.image` instead. Disable the receiver's
-  `container.image.name/.tag` resource attributes and extract them with
-  `k8sattributes`, which does not overwrite attributes that are already set.
-- **Single image string.** Topology nodes have one `k8s.container.image`.
-  Concatenate name and tag in OTTL if the node property should stay the same.
-
-**Required work:** re-add an extension metrics pipeline (plus its ingest
-source) with a CONTAINER `smartscapeNode` step (`extractNode: true`). It must
-use the built-in idComponents `k8s.cluster.uid`, `k8s.pod.uid`,
-`k8s.container.name`. The 1.2.0 version omitted the cluster UID and so produced
-IDs that did not match.
+**Alternative not taken:** building container nodes from `k8s.container.*`
+metrics. That needs an extension metrics pipeline again, and it has the same
+gaps for init containers and digest images.
 
 ---
 
@@ -165,8 +144,8 @@ Both metric options yield a Davis event from a DT-side alert, not a
 |---|---|---|
 | Cluster / namespace / node / workload / service / pod entities, edges, `k8s.object` | ✅ OTTL + `k8sattributes` + OpenPipeline | ✅ same |
 | Pod → top-level workload edges (RS→Deployment, Job→CronJob) | ✅ `k8sattributes` | ✅ same |
-| Container nodes with image and edges | ❌ (✅ if built from metrics, minus init containers) | ✅ `dtk8stopology` |
-| Workload dims during `k8sattributes` warm-up | ⚠️ gap of about one pull cycle | ✅ cache |
+| Container nodes with image and edges | ✅ `k8s_cluster` entity events, minus init containers | ✅ same (`dtk8stopology` removed) |
+| Workload dims during `k8sattributes` warm-up | ⚠️ gap until the next change or 15 m pull | ⚠️ same (cache removed with `dtk8stopology`) |
 | K8s Events → `KUBERNETES_EVENT` Davis records | ✅ `transform/k8sevents` | ✅ same |
 | Event volume cap | ⚠️ `log_dedup` per key, no cluster cap | ✅ per entity + per cluster |
 | OOM-kill events | ❌ (metric + DT-side alert possible) | ✅ (re-fires, see known issue) |
@@ -180,18 +159,20 @@ in stock `transform` processors and `k8sattributes`:
 
 | Capability | Component |
 |---|---|
-| Per-kind topology attrs (`k8s.topo.node.type`, `event.provider`, identity fields) | `transform/topology` |
-| `k8s.object` (full K8s object JSON) | `transform/topology` — `String(body)` |
-| Pod → top-level workload resolution | `k8sattributes` (same config as the metrics pipeline) |
-| `k8s.workload.name/.kind` cascade | `transform/workload_dims` (log_statements) |
+| Entity events (`entity.type`, `entity.id`, `entity.description`, event name) | `transform/entity_events` |
+| `k8s.object` (full K8s object JSON, no `managedFields`) | `transform/entity_events` — `String(body)` |
+| Container entities | `k8s_cluster` entity events + `filter/container_entities` |
+| Pod → top-level workload resolution | `k8sattributes` (same config as the metrics pipeline) + `transform/entity_workload` |
+| `k8s.workload.name/.kind` cascade | DT side: `map-otel-entity-events` in the logs pipeline |
 | K8s Event → Davis field mapping | `transform/k8sevents` |
 | K8S_CLUSTER entity | OpenPipeline — fires on every record with `k8s.cluster.uid` |
 | Namespace / node matchers | Name-based matchers in OpenPipeline |
 
 Three older reasons for keeping custom code no longer apply:
 
-1. **Heartbeat/TTL refresh.** Topology runs in pull mode every 120 s and
-   re-lists every object each cycle, so entities refresh without it.
+1. **Heartbeat/TTL refresh.** `k8s_objects/entities_pull` re-lists every
+   object every 15 m, and `k8s_cluster` re-emits container state on each 15 m
+   resync, so entities refresh without it.
 2. **Stateful UID cache.** Smartscape IDs key on cluster UID plus names, never
    on `k8s.namespace.uid` / `k8s.node.uid`.
 3. **Two-level owner resolution.** `k8sattributes` resolves pod → RS →
