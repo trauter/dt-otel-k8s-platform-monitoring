@@ -11,43 +11,46 @@ data:
         collection_interval: 60s
         node_conditions_to_report: [Ready, MemoryPressure, DiskPressure, PIDPressure]
         allocatable_types_to_report: [cpu, memory, pods]
-    
-      # Topology receiver: all objects in pull mode so every pod is discovered on
-      # each 120s cycle regardless of when it was created vs when the collector started.
-      # Watch mode only fires for changes after the watch begins, so pre-existing pods
-      # are invisible to it — pull mode is required for complete discovery.
-      k8s_objects/topology:
+        # Also feeds logs/entities: k8s_cluster emits OTel entity events (legacy
+        # otel.entity.* shape) on every change and on each informer resync. Only its
+        # `container` entities are kept (filter/container_entities) — they are the one
+        # entity type k8s_objects can't produce, because OTTL can't fan one pod record
+        # out into one record per container. 15m resync = entity.report.interval.
+        metadata_collection_interval: 15m
+
+      # Entity receivers: the source of the OTel entity events (entity.state /
+      # entity.delete) built by transform/entity_events. Two instances cover the same
+      # kinds:
+      #   * watch: every change (ADDED / MODIFIED / DELETED) as it happens.
+      #     DELETED → entity.delete.
+      #   * pull:  the full list on start-up (pull ticks immediately) and again every
+      #     15m, so Smartscape nodes of objects that never change are refreshed.
+      #     Matches entity.report.interval (900s). This is also why the watch does not
+      #     set include_initial_state — it would send every object twice on start-up.
+      k8s_objects/entities_watch:
         auth_type: serviceAccount
         objects:
-          - name: namespaces
-            mode: pull
-            interval: 120s
-          - name: nodes
-            mode: pull
-            interval: 120s
-          - name: pods
-            mode: pull
-            interval: 120s
-          - name: services
-            mode: pull
-            interval: 120s
-          - name: deployments
-            group: apps
-            mode: pull
-            interval: 120s
-          - name: statefulsets
-            group: apps
-            mode: pull
-            interval: 120s
-          - name: daemonsets
-            group: apps
-            mode: pull
-            interval: 120s
-          - name: replicasets
-            group: apps
-            mode: pull
-            interval: 120s
-    
+          - {name: namespaces, mode: watch}
+          - {name: nodes, mode: watch}
+          - {name: pods, mode: watch}
+          - {name: services, mode: watch}
+          - {name: deployments, group: apps, mode: watch}
+          - {name: statefulsets, group: apps, mode: watch}
+          - {name: daemonsets, group: apps, mode: watch}
+          - {name: replicasets, group: apps, mode: watch}
+
+      k8s_objects/entities_pull:
+        auth_type: serviceAccount
+        objects:
+          - {name: namespaces, mode: pull, interval: 15m}
+          - {name: nodes, mode: pull, interval: 15m}
+          - {name: pods, mode: pull, interval: 15m}
+          - {name: services, mode: pull, interval: 15m}
+          - {name: deployments, group: apps, mode: pull, interval: 15m}
+          - {name: statefulsets, group: apps, mode: pull, interval: 15m}
+          - {name: daemonsets, group: apps, mode: pull, interval: 15m}
+          - {name: replicasets, group: apps, mode: pull, interval: 15m}
+
       # Events receiver: watch mode only — pods for OOM-kill detection,
       # K8s events for KUBERNETES_EVENT Davis ingestion.
       k8s_objects/events:
@@ -58,19 +61,19 @@ data:
           - name: events
             group: ""
             mode: watch          # Phase F: watch K8s events API for KUBERNETES_EVENT ingestion
-    
+
     processors:
       memory_limiter:
         limit_mib: 400
         spike_limit_mib: 100
         check_interval: 5s
-    
+
       # Stamps k8s.cluster.name and k8s.cluster.uid from OTEL_RESOURCE_ATTRIBUTES env var.
       resourcedetection:
         detectors: [env]
         timeout: 2s
         override: false
-    
+
       # Enriches k8s_cluster container metrics with workload owner names (deployment,
       # daemonset, etc.) by looking up the pod by k8s.pod.uid in the k8s API.
       # Required because k8sclusterreceiver does not include owner references on
@@ -90,23 +93,17 @@ data:
           - sources:
               - from: resource_attribute
                 name: k8s.pod.uid
-    
-      # Splits a shared ResourceLogs into one ResourceLogs per distinct k8s.pod.uid
-      # value before k8sattributes runs. k8sobjects pull mode batches all pods in a
-      # namespace into a single ResourceLogs; transform/topology writes per-pod
-      # attributes to the shared resource, leaving only the last pod's UID.
-      # groupbyattrs/pod reads the per-record k8s.pod.uid attribute (set by
-      # transform/topology on log record attributes) and promotes it to a fresh
-      # per-pod resource so k8sattributes resolves the correct workload metadata.
-      # Non-pod records (no k8s.pod.uid) are collected into a separate resource and
-      # pass through unchanged.
+
+      # Splits the per-namespace ResourceLogs that k8s_objects emits into one
+      # ResourceLogs per pod, keyed by the record attribute k8s.pod.uid (set by
+      # transform/entity_events on pod state events only). k8sattributes reads the pod
+      # UID from the resource; without the split it would apply one pod's workload to
+      # every pod of the namespace. Records without k8s.pod.uid keep their resource.
       groupbyattrs/pod:
         keys: [k8s.pod.uid]
-    
+
       # Derives k8s.workload.name / k8s.workload.kind from the kind-specific resource
       # attribute emitted by k8sclusterreceiver (e.g. k8s.deployment.name → workload.name).
-      # log_statements promote workload names from resource.attributes (set by k8sattributes
-      # on pod records) into log record attributes for OpenPipeline entity resolution.
       transform/workload_dims:
         metric_statements:
           - context: resource
@@ -126,33 +123,7 @@ data:
               - set(attributes["k8s.workload.kind"], "job") where attributes["k8s.job.name"] != nil and attributes["k8s.workload.kind"] == nil
               - set(attributes["k8s.workload.name"], attributes["k8s.replicaset.name"]) where attributes["k8s.replicaset.name"] != nil and attributes["k8s.workload.name"] == nil
               - set(attributes["k8s.workload.kind"], "replicaset") where attributes["k8s.replicaset.name"] != nil and attributes["k8s.workload.kind"] == nil
-        log_statements:
-          - context: log
-            statements:
-              # Promote workload names from resource.attributes (written by k8sattributes on pod
-              # records) into log record attributes so OpenPipeline entity matchers can read them.
-              - set(attributes["k8s.deployment.name"], resource.attributes["k8s.deployment.name"]) where resource.attributes["k8s.deployment.name"] != nil
-              - set(attributes["k8s.statefulset.name"], resource.attributes["k8s.statefulset.name"]) where resource.attributes["k8s.statefulset.name"] != nil
-              - set(attributes["k8s.daemonset.name"], resource.attributes["k8s.daemonset.name"]) where resource.attributes["k8s.daemonset.name"] != nil
-              - set(attributes["k8s.replicaset.name"], resource.attributes["k8s.replicaset.name"]) where resource.attributes["k8s.replicaset.name"] != nil
-              - set(attributes["k8s.job.name"], resource.attributes["k8s.job.name"]) where resource.attributes["k8s.job.name"] != nil
-              - set(attributes["k8s.cronjob.name"], resource.attributes["k8s.cronjob.name"]) where resource.attributes["k8s.cronjob.name"] != nil
-              # Workload name/kind cascade — same priority order as metric_statements.
-              # For workload records (deployment etc.) k8s.workload.name is already set by
-              # transform/topology so these are no-ops; they only fire on pod records.
-              - set(attributes["k8s.workload.name"], attributes["k8s.deployment.name"]) where attributes["k8s.deployment.name"] != nil and attributes["k8s.workload.name"] == nil
-              - set(attributes["k8s.workload.kind"], "deployment") where attributes["k8s.deployment.name"] != nil and attributes["k8s.workload.kind"] == nil
-              - set(attributes["k8s.workload.name"], attributes["k8s.statefulset.name"]) where attributes["k8s.statefulset.name"] != nil and attributes["k8s.workload.name"] == nil
-              - set(attributes["k8s.workload.kind"], "statefulset") where attributes["k8s.statefulset.name"] != nil and attributes["k8s.workload.kind"] == nil
-              - set(attributes["k8s.workload.name"], attributes["k8s.cronjob.name"]) where attributes["k8s.cronjob.name"] != nil and attributes["k8s.workload.name"] == nil
-              - set(attributes["k8s.workload.kind"], "cronjob") where attributes["k8s.cronjob.name"] != nil and attributes["k8s.workload.kind"] == nil
-              - set(attributes["k8s.workload.name"], attributes["k8s.daemonset.name"]) where attributes["k8s.daemonset.name"] != nil and attributes["k8s.workload.name"] == nil
-              - set(attributes["k8s.workload.kind"], "daemonset") where attributes["k8s.daemonset.name"] != nil and attributes["k8s.workload.kind"] == nil
-              - set(attributes["k8s.workload.name"], attributes["k8s.job.name"]) where attributes["k8s.job.name"] != nil and attributes["k8s.workload.name"] == nil
-              - set(attributes["k8s.workload.kind"], "job") where attributes["k8s.job.name"] != nil and attributes["k8s.workload.kind"] == nil
-              - set(attributes["k8s.workload.name"], attributes["k8s.replicaset.name"]) where attributes["k8s.replicaset.name"] != nil and attributes["k8s.workload.name"] == nil
-              - set(attributes["k8s.workload.kind"], "replicaset") where attributes["k8s.replicaset.name"] != nil and attributes["k8s.workload.kind"] == nil
-    
+
       batch:
         timeout: 10s
         send_batch_size: 1000
@@ -161,7 +132,7 @@ data:
       # it instead of enumerating event.provider values. Note this does NOT let an
       # extension ingest source claim the data — for that DT matches the server-side
       # ingest path, not this attribute — but a routing rule can read it fine.
-      # Runs last so records fanned out by dtk8stopology / dtk8seventsprocessor
+      # Runs last so records fanned out by dtk8seventsprocessor
       # are tagged too.
       transform/openpipeline_source_logs:
         log_statements:
@@ -169,79 +140,152 @@ data:
             statements:
               - set(attributes["dt.openpipeline.source"], "custom:dt-k8s-otel-topology")
 
-      # Phase 1: maps k8sobjects/topology pull-mode records to KUBERNETES_OTEL_TOPO topology
-      # events via stock OTTL.  Each record's body IS the K8s object (no {type,object} wrapper).
-      # resource context stamps cluster identity; log context sets per-kind topology attrs,
-      # k8s.object (full JSON), and resource.attributes["k8s.pod.uid"] for k8sattributes.
-      transform/topology:
+      # Maps k8s_objects records to OTel entity events
+      # (https://opentelemetry.io/docs/specs/otel/entities/entity-events/):
+      #   event_name              entity.state | entity.delete (watch DELETED)
+      #   entity.type             k8s.<kind>                semconv entity type
+      #   entity.id               {k8s.<kind>.uid: <uid>}   semconv identity
+      #   entity.description      names, pod phase/node, owning Deployment of a
+      #                           ReplicaSet, and k8s.object = the full object JSON
+      #                           (managedFields stripped)
+      #   entity.report.interval  900 s — k8s_objects/entities_pull re-sends every 15m
+      # The object travels once, inside entity.description; the body is emptied.
+      # Delete events carry type + id only. DT-specific derivations (workload kind/name,
+      # Smartscape ID components) happen in the extension's logs pipeline, not here.
+      transform/entity_events:
+        error_mode: ignore
         log_statements:
           - context: resource
             statements:
               - set(attributes["k8s.cluster.name"], "${env:K8S_CLUSTER_NAME}")
               - set(attributes["k8s.cluster.uid"], "${env:K8S_CLUSTER_UID}")
+          # k8s_cluster container entity events: rename the pre-spec otel.entity.*
+          # attributes to the spec names. Description keys stay as k8s_cluster emits
+          # them (k8s.container.name, k8s.pod.uid, container.image.name/tag, ...);
+          # entity.id is {container.id: <runtime id>}.
+          - context: log
+            conditions:
+              - attributes["otel.entity.event.type"] != nil
+            statements:
+              - set(event_name, "entity.state") where attributes["otel.entity.event.type"] == "entity_state"
+              - set(event_name, "entity.delete") where attributes["otel.entity.event.type"] == "entity_delete"
+              - set(attributes["entity.type"], attributes["otel.entity.type"])
+              - set(attributes["entity.id"], attributes["otel.entity.id"])
+              - set(attributes["entity.description"], attributes["otel.entity.attributes"])
+              - set(attributes["entity.report.interval"], attributes["otel.entity.interval"] / 1000) where attributes["otel.entity.interval"] != nil
+              - set(attributes["k8s.pod.uid"], attributes["entity.description"]["k8s.pod.uid"]) where event_name == "entity.state"
+              - delete_matching_keys(attributes, "^otel\\.entity\\.")
+          # k8s_objects records.
+          - context: log
+            conditions:
+              - attributes["k8s.resource.name"] != nil
+            statements:
+              # Normalize: watch records wrap the object as {type, object}; pull
+              # records are the object itself.
+              - set(attributes["k8s_otel.watch_type"], body["type"]) where body["object"] != nil
+              - set(cache["object"], body["object"]) where body["object"] != nil
+              - set(body, cache["object"]) where cache["object"] != nil
+              - delete_key(body["metadata"], "managedFields")
+              # Watch mode stamps the legacy event.name = <object name>; drop it so it
+              # can't be mistaken for the entity event name.
+              - delete_key(attributes, "event.name")
+              - delete_key(attributes, "event.domain")
+              # k8s_objects only sets the observed timestamp; the spec wants Timestamp =
+              # when the event was generated.
+              - set(time, observed_time)
+              - set(event_name, "entity.state")
+              - set(event_name, "entity.delete") where attributes["k8s_otel.watch_type"] == "DELETED"
+              # k8s.namespace
+              - set(attributes["entity.type"], "k8s.namespace") where attributes["k8s.resource.name"] == "namespaces"
+              - 'set(attributes["entity.id"], {"k8s.namespace.uid": body["metadata"]["uid"]}) where attributes["k8s.resource.name"] == "namespaces"'
+              - set(attributes["entity.description"]["k8s.namespace.name"], body["metadata"]["name"]) where attributes["k8s.resource.name"] == "namespaces"
+              # k8s.node
+              - set(attributes["entity.type"], "k8s.node") where attributes["k8s.resource.name"] == "nodes"
+              - 'set(attributes["entity.id"], {"k8s.node.uid": body["metadata"]["uid"]}) where attributes["k8s.resource.name"] == "nodes"'
+              - set(attributes["entity.description"]["k8s.node.name"], body["metadata"]["name"]) where attributes["k8s.resource.name"] == "nodes"
+              - set(attributes["entity.description"]["k8s.node.system_uuid"], body["status"]["nodeInfo"]["systemUUID"]) where attributes["k8s.resource.name"] == "nodes"
+              # k8s.pod
+              - set(attributes["entity.type"], "k8s.pod") where attributes["k8s.resource.name"] == "pods"
+              - 'set(attributes["entity.id"], {"k8s.pod.uid": body["metadata"]["uid"]}) where attributes["k8s.resource.name"] == "pods"'
+              - set(attributes["entity.description"]["k8s.pod.name"], body["metadata"]["name"]) where attributes["k8s.resource.name"] == "pods"
+              - set(attributes["entity.description"]["k8s.pod.phase"], body["status"]["phase"]) where attributes["k8s.resource.name"] == "pods"
+              - set(attributes["entity.description"]["k8s.node.name"], body["spec"]["nodeName"]) where attributes["k8s.resource.name"] == "pods"
+              # k8s.service
+              - set(attributes["entity.type"], "k8s.service") where attributes["k8s.resource.name"] == "services"
+              - 'set(attributes["entity.id"], {"k8s.service.uid": body["metadata"]["uid"]}) where attributes["k8s.resource.name"] == "services"'
+              - set(attributes["entity.description"]["k8s.service.name"], body["metadata"]["name"]) where attributes["k8s.resource.name"] == "services"
+              # k8s.deployment
+              - set(attributes["entity.type"], "k8s.deployment") where attributes["k8s.resource.name"] == "deployments"
+              - 'set(attributes["entity.id"], {"k8s.deployment.uid": body["metadata"]["uid"]}) where attributes["k8s.resource.name"] == "deployments"'
+              - set(attributes["entity.description"]["k8s.deployment.name"], body["metadata"]["name"]) where attributes["k8s.resource.name"] == "deployments"
+              # k8s.statefulset
+              - set(attributes["entity.type"], "k8s.statefulset") where attributes["k8s.resource.name"] == "statefulsets"
+              - 'set(attributes["entity.id"], {"k8s.statefulset.uid": body["metadata"]["uid"]}) where attributes["k8s.resource.name"] == "statefulsets"'
+              - set(attributes["entity.description"]["k8s.statefulset.name"], body["metadata"]["name"]) where attributes["k8s.resource.name"] == "statefulsets"
+              # k8s.daemonset
+              - set(attributes["entity.type"], "k8s.daemonset") where attributes["k8s.resource.name"] == "daemonsets"
+              - 'set(attributes["entity.id"], {"k8s.daemonset.uid": body["metadata"]["uid"]}) where attributes["k8s.resource.name"] == "daemonsets"'
+              - set(attributes["entity.description"]["k8s.daemonset.name"], body["metadata"]["name"]) where attributes["k8s.resource.name"] == "daemonsets"
+              # k8s.replicaset
+              - set(attributes["entity.type"], "k8s.replicaset") where attributes["k8s.resource.name"] == "replicasets"
+              - 'set(attributes["entity.id"], {"k8s.replicaset.uid": body["metadata"]["uid"]}) where attributes["k8s.resource.name"] == "replicasets"'
+              - set(attributes["entity.description"]["k8s.replicaset.name"], body["metadata"]["name"]) where attributes["k8s.resource.name"] == "replicasets"
+              # Owning Deployment of a ReplicaSet (ReplicaSet → Deployment edge). Guarded
+              # so it never indexes a missing/empty ownerReferences list.
+              - set(attributes["entity.description"]["k8s.deployment.name"], body["metadata"]["ownerReferences"][0]["name"]) where attributes["k8s.resource.name"] == "replicasets" and IsList(body["metadata"]["ownerReferences"]) and Len(body["metadata"]["ownerReferences"]) > 0 and body["metadata"]["ownerReferences"][0]["kind"] == "Deployment"
+              # Common description fields.
+              - set(attributes["entity.description"]["k8s.namespace.name"], body["metadata"]["namespace"]) where body["metadata"]["namespace"] != nil
+              - set(attributes["entity.description"]["k8s.object"], String(body))
+              - set(attributes["entity.report.interval"], 900) where event_name == "entity.state"
+              - delete_key(attributes, "entity.description") where event_name == "entity.delete"
+              # Pod UID for groupbyattrs/pod + k8sattributes (removed again in
+              # transform/entity_workload).
+              - set(attributes["k8s.pod.uid"], body["metadata"]["uid"]) where attributes["k8s.resource.name"] == "pods" and event_name == "entity.state"
+              - delete_key(attributes, "k8s_otel.watch_type")
+              - delete_key(attributes, "k8s.resource.name")
+              - set(body, "")
+
+      # Adds the owning workloads of pods and containers (resolved by k8sattributes
+      # onto the per-pod resource) to their entity.description as semconv
+      # k8s.<kind>.name, then removes the helper attributes so they don't leak into
+      # the event.
+      # Keeps only k8s_cluster's container entity events (everything else comes from
+      # k8s_objects with the full object), and drops containers that have no runtime
+      # ID yet (not started): k8s_cluster keys its entities by container.id, so all of
+      # them would collide on "".
+      filter/container_entities:
+        error_mode: ignore
+        logs:
+          log_record:
+            - attributes["otel.entity.type"] != nil and attributes["otel.entity.type"] != "container"
+            - attributes["otel.entity.type"] == "container" and attributes["otel.entity.id"]["container.id"] == ""
+
+      transform/entity_workload:
+        error_mode: ignore
+        log_statements:
           - context: log
             statements:
-              # Common topology fields on every record.
-              - set(attributes["event.provider"], "KUBERNETES_OTEL_TOPO")
-              - set(attributes["event.kind"], "topology_node")
-              - set(attributes["k8s.cluster.name"], "${env:K8S_CLUSTER_NAME}")
-              - set(attributes["k8s.cluster.uid"], "${env:K8S_CLUSTER_UID}")
-              - set(attributes["k8s.object"], String(body))
-              # Namespace
-              - set(attributes["k8s.topo.node.type"], "K8S_NAMESPACE") where attributes["k8s.resource.name"] == "namespaces"
-              - set(attributes["k8s.namespace.name"], body["metadata"]["name"]) where attributes["k8s.resource.name"] == "namespaces"
-              - set(attributes["k8s.namespace.uid"], body["metadata"]["uid"]) where attributes["k8s.resource.name"] == "namespaces"
-              # Node
-              - set(attributes["k8s.topo.node.type"], "K8S_NODE") where attributes["k8s.resource.name"] == "nodes"
-              - set(attributes["k8s.node.name"], body["metadata"]["name"]) where attributes["k8s.resource.name"] == "nodes"
-              - set(attributes["k8s.node.uid"], body["metadata"]["uid"]) where attributes["k8s.resource.name"] == "nodes"
-              - set(attributes["k8s.node.system_uuid"], body["status"]["nodeInfo"]["systemUUID"]) where attributes["k8s.resource.name"] == "nodes" and body["status"]["nodeInfo"]["systemUUID"] != nil
-              # Pod — workload attrs filled in later by k8sattributes + transform/workload_dims.
-              - set(attributes["k8s.topo.node.type"], "K8S_POD") where attributes["k8s.resource.name"] == "pods"
-              - set(attributes["k8s.pod.name"], body["metadata"]["name"]) where attributes["k8s.resource.name"] == "pods"
-              - set(attributes["k8s.pod.uid"], body["metadata"]["uid"]) where attributes["k8s.resource.name"] == "pods"
-              - set(attributes["k8s.namespace.name"], body["metadata"]["namespace"]) where attributes["k8s.resource.name"] == "pods" and body["metadata"]["namespace"] != nil
-              - set(attributes["k8s.pod.phase"], body["status"]["phase"]) where attributes["k8s.resource.name"] == "pods" and body["status"]["phase"] != nil
-              - set(attributes["k8s.node.name"], body["spec"]["nodeName"]) where attributes["k8s.resource.name"] == "pods" and body["spec"]["nodeName"] != nil
-              # Deployment
-              - set(attributes["k8s.topo.node.type"], "K8S_DEPLOYMENT") where attributes["k8s.resource.name"] == "deployments"
-              - set(attributes["k8s.deployment.name"], body["metadata"]["name"]) where attributes["k8s.resource.name"] == "deployments"
-              - set(attributes["k8s.namespace.name"], body["metadata"]["namespace"]) where attributes["k8s.resource.name"] == "deployments"
-              - set(attributes["k8s.workload.name"], body["metadata"]["name"]) where attributes["k8s.resource.name"] == "deployments"
-              - set(attributes["k8s.workload.kind"], "deployment") where attributes["k8s.resource.name"] == "deployments"
-              # StatefulSet
-              - set(attributes["k8s.topo.node.type"], "K8S_STATEFULSET") where attributes["k8s.resource.name"] == "statefulsets"
-              - set(attributes["k8s.statefulset.name"], body["metadata"]["name"]) where attributes["k8s.resource.name"] == "statefulsets"
-              - set(attributes["k8s.namespace.name"], body["metadata"]["namespace"]) where attributes["k8s.resource.name"] == "statefulsets"
-              - set(attributes["k8s.workload.name"], body["metadata"]["name"]) where attributes["k8s.resource.name"] == "statefulsets"
-              - set(attributes["k8s.workload.kind"], "statefulset") where attributes["k8s.resource.name"] == "statefulsets"
-              # DaemonSet
-              - set(attributes["k8s.topo.node.type"], "K8S_DAEMONSET") where attributes["k8s.resource.name"] == "daemonsets"
-              - set(attributes["k8s.daemonset.name"], body["metadata"]["name"]) where attributes["k8s.resource.name"] == "daemonsets"
-              - set(attributes["k8s.namespace.name"], body["metadata"]["namespace"]) where attributes["k8s.resource.name"] == "daemonsets"
-              - set(attributes["k8s.workload.name"], body["metadata"]["name"]) where attributes["k8s.resource.name"] == "daemonsets"
-              - set(attributes["k8s.workload.kind"], "daemonset") where attributes["k8s.resource.name"] == "daemonsets"
-              # ReplicaSet
-              - set(attributes["k8s.topo.node.type"], "K8S_REPLICASET") where attributes["k8s.resource.name"] == "replicasets"
-              - set(attributes["k8s.replicaset.name"], body["metadata"]["name"]) where attributes["k8s.resource.name"] == "replicasets"
-              - set(attributes["k8s.namespace.name"], body["metadata"]["namespace"]) where attributes["k8s.resource.name"] == "replicasets"
-              - set(attributes["k8s.workload.name"], body["metadata"]["name"]) where attributes["k8s.resource.name"] == "replicasets"
-              - set(attributes["k8s.workload.kind"], "replicaset") where attributes["k8s.resource.name"] == "replicasets"
-              # Owning Deployment, for the ReplicaSet → Deployment edge. Guarded so it never
-              # indexes a missing/empty ownerReferences list (and short-circuits).
-              - set(attributes["k8s.deployment.name"], body["metadata"]["ownerReferences"][0]["name"]) where attributes["k8s.resource.name"] == "replicasets" and IsList(body["metadata"]["ownerReferences"]) and Len(body["metadata"]["ownerReferences"]) > 0 and body["metadata"]["ownerReferences"][0]["kind"] == "Deployment"
-              # Service
-              - set(attributes["k8s.topo.node.type"], "K8S_SERVICE") where attributes["k8s.resource.name"] == "services"
-              - set(attributes["k8s.service.name"], body["metadata"]["name"]) where attributes["k8s.resource.name"] == "services"
-              - set(attributes["k8s.namespace.name"], body["metadata"]["namespace"]) where attributes["k8s.resource.name"] == "services"
-
-      # Phase 2: container fan-out only — emits one CONTAINER record per
-      # containers[]/initContainers[] element enriched with k8s.container.image.
-      dtk8stopology:
-        cluster_name: "${env:K8S_CLUSTER_NAME}"
-        cluster_uid: "${env:K8S_CLUSTER_UID}"
+              - set(attributes["entity.description"]["k8s.deployment.name"], resource.attributes["k8s.deployment.name"]) where (attributes["entity.type"] == "k8s.pod" or attributes["entity.type"] == "container") and event_name == "entity.state"
+              - set(attributes["entity.description"]["k8s.statefulset.name"], resource.attributes["k8s.statefulset.name"]) where (attributes["entity.type"] == "k8s.pod" or attributes["entity.type"] == "container") and event_name == "entity.state"
+              - set(attributes["entity.description"]["k8s.daemonset.name"], resource.attributes["k8s.daemonset.name"]) where (attributes["entity.type"] == "k8s.pod" or attributes["entity.type"] == "container") and event_name == "entity.state"
+              - set(attributes["entity.description"]["k8s.replicaset.name"], resource.attributes["k8s.replicaset.name"]) where (attributes["entity.type"] == "k8s.pod" or attributes["entity.type"] == "container") and event_name == "entity.state"
+              - set(attributes["entity.description"]["k8s.job.name"], resource.attributes["k8s.job.name"]) where (attributes["entity.type"] == "k8s.pod" or attributes["entity.type"] == "container") and event_name == "entity.state"
+              - set(attributes["entity.description"]["k8s.cronjob.name"], resource.attributes["k8s.cronjob.name"]) where (attributes["entity.type"] == "k8s.pod" or attributes["entity.type"] == "container") and event_name == "entity.state"
+              - delete_key(attributes, "k8s.pod.uid")
+          - context: resource
+            statements:
+              - delete_key(attributes, "k8s.pod.uid")
+              - delete_key(attributes, "k8s.deployment.name")
+              - delete_key(attributes, "k8s.statefulset.name")
+              - delete_key(attributes, "k8s.daemonset.name")
+              - delete_key(attributes, "k8s.replicaset.name")
+              - delete_key(attributes, "k8s.job.name")
+              - delete_key(attributes, "k8s.cronjob.name")
 
       # Phase 3: K8s Event watch records → KUBERNETES_EVENT Davis event attrs via OTTL.
+      # Watch mode: body = {type, object: <Event>}. All statements gate on k8s.resource.name
+      # == "events" and body["type"] != "DELETED". dtk8seventsprocessor (below) then
+      # applies throttle and passes records through; pod records are routed to OOM fan-out.
       transform/k8sevents:
         log_statements:
           - context: resource
@@ -272,13 +316,15 @@ data:
               - set(attributes["event.start"], body["object"]["lastTimestamp"]) where attributes["k8s.resource.name"] == "events" and body["type"] != "DELETED" and body["object"]["lastTimestamp"] != nil
               - set(attributes["event.end"], body["object"]["lastTimestamp"]) where attributes["k8s.resource.name"] == "events" and body["type"] != "DELETED" and body["object"]["lastTimestamp"] != nil
 
-      # Phase 3: throttles KUBERNETES_EVENT records and fans out OOM kills.
+      # Phase 3: throttles KUBERNETES_EVENT records (mapped by transform/k8sevents) and
+      # fans out OOM-kill Pod MODIFIED watch events → KUBERNETES_INFERRED_EVENT.
+      # UID dedup dropped (Davis deduplicates events natively).
       dtk8seventsprocessor:
         cluster_name: "${env:K8S_CLUSTER_NAME}"
         cluster_uid: "${env:K8S_CLUSTER_UID}"
         max_events_per_entity_per_hour: 1000
         max_events_per_cluster_per_hour: 10000
-    
+
     connectors:
       # Phase G: MetricsToLogs connector — evaluates anomaly-detection rules
       # against incoming metric data points and emits KUBERNETES_ANOMALY_DETECTION
@@ -296,7 +342,7 @@ data:
             event_type: AVAILABILITY_EVENT
             event_name: "Container crash loop detected"
             event_description: "Container {{k8s.container.name}} restarted {{value}} times in the last {{window}}s"
-    
+
           - id: node_not_ready
             metric_key: k8s.node.condition_ready
             group_by: [k8s.cluster.uid, k8s.node.name]
@@ -306,7 +352,7 @@ data:
             event_type: AVAILABILITY_EVENT
             event_name: "Node not ready"
             event_description: "Node {{k8s.node.name}} has been not-ready for {{window}}s"
-    
+
           - id: deployment_unavailable
             metric_key: k8s.deployment.available
             group_by: [k8s.cluster.uid, k8s.namespace.name, k8s.deployment.name]
@@ -316,7 +362,7 @@ data:
             event_type: AVAILABILITY_EVENT
             event_name: "Deployment has no available replicas"
             event_description: "Deployment {{k8s.deployment.name}} in {{k8s.namespace.name}} has 0 available replicas"
-    
+
           - id: daemonset_misscheduled
             metric_key: k8s.daemonset.misscheduled_nodes
             group_by: [k8s.cluster.uid, k8s.namespace.name, k8s.daemonset.name]
@@ -326,36 +372,37 @@ data:
             event_type: ERROR_EVENT
             event_name: "DaemonSet has misscheduled pods"
             event_description: "DaemonSet {{k8s.daemonset.name}} has {{value}} misscheduled pods"
-    
+
     exporters:
       # Metrics: classic API token (metrics.ingest scope).
       otlphttp/metrics:
         endpoint: "${DT_ENDPOINT}"
         headers:
           Authorization: "Api-Token ${DT_API_TOKEN}"
-    
+
       # Logs/topology events: platform token (storage:logs:write scope).
       otlphttp/logs:
         endpoint: "${DT_ENDPOINT}"
         headers:
           Authorization: "Api-Token ${DT_PLATFORM_TOKEN}"
-    
+
       debug:
         verbosity: basic
-    
+
     service:
       pipelines:
         metrics:
           receivers: [k8s_cluster]
           processors: [memory_limiter, resourcedetection, k8sattributes, transform/workload_dims, batch]
           exporters: [otlphttp/metrics, debug, alertingengine]
-    
-        # Topology pipeline: OTTL maps raw k8sobjects → KUBERNETES_OTEL_TOPO attrs;
-        # k8sattributes resolves pod→workload; workload_dims promotes to record attrs;
-        # dtk8stopology fans out pod records into CONTAINER records with image enrichment.
-        logs/topology:
-          receivers: [k8s_objects/topology]
-          processors: [memory_limiter, transform/topology, groupbyattrs/pod, k8sattributes, transform/workload_dims, dtk8stopology, transform/openpipeline_source_logs, batch]
+
+        # Entity pipeline → OTel entity events (transform/entity_events):
+        # k8s_objects watch + 15m pull for namespaces, nodes, pods, services and
+        # workloads (with the full object); k8s_cluster for containers only.
+        # k8sattributes adds the owning workloads of pods and containers.
+        logs/entities:
+          receivers: [k8s_objects/entities_watch, k8s_objects/entities_pull, k8s_cluster]
+          processors: [memory_limiter, filter/container_entities, transform/entity_events, groupbyattrs/pod, k8sattributes, transform/entity_workload, transform/openpipeline_source_logs, batch]
           exporters: [otlphttp/logs, debug]
 
         # Events pipeline: transform/k8sevents maps K8s Event objects → KUBERNETES_EVENT attrs;
@@ -364,7 +411,7 @@ data:
           receivers: [k8s_objects/events]
           processors: [memory_limiter, transform/k8sevents, dtk8seventsprocessor, transform/openpipeline_source_logs, batch]
           exporters: [otlphttp/logs, debug]
-    
+
         # Phase G alerting pipeline — KUBERNETES_ANOMALY_DETECTION events from connector.
         logs/alerts:
           receivers: [alertingengine]
