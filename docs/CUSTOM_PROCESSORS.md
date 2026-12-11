@@ -172,7 +172,8 @@ Three older reasons for keeping custom code no longer apply:
 
 1. **Heartbeat/TTL refresh.** `k8s_objects/entities_pull` re-lists every
    object every 15 m, and `k8s_cluster` re-emits container state on each 15 m
-   resync, so entities refresh without it.
+   resync, so entities refresh without it. A 15 min gap between updates keeps
+   a node's Smartscape lifetime continuous (checked on kind, 2026-12-11).
 2. **Stateful UID cache.** Smartscape IDs key on cluster UID plus names, never
    on `k8s.namespace.uid` / `k8s.node.uid`.
 3. **Two-level owner resolution.** `k8sattributes` resolves pod → RS →
