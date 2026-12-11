@@ -51,13 +51,12 @@ data:
           - {name: daemonsets, group: apps, mode: pull, interval: 15m}
           - {name: replicasets, group: apps, mode: pull, interval: 15m}
 
-      # Events receiver: watch mode only — pods for OOM-kill detection,
-      # K8s events for KUBERNETES_EVENT Davis ingestion.
+      # Events receiver: watch mode, K8s events for KUBERNETES_EVENT Davis ingestion.
+      # Pods are not watched here: they were only needed for OOM-kill detection,
+      # which was dropped together with dtk8seventsprocessor.
       k8s_objects/events:
         auth_type: serviceAccount
         objects:
-          - name: pods
-            mode: watch
           - name: events
             group: ""
             mode: watch          # Phase F: watch K8s events API for KUBERNETES_EVENT ingestion
@@ -132,8 +131,7 @@ data:
       # it instead of enumerating event.provider values. Note this does NOT let an
       # extension ingest source claim the data — for that DT matches the server-side
       # ingest path, not this attribute — but a routing rule can read it fine.
-      # Runs last so records fanned out by dtk8seventsprocessor
-      # are tagged too.
+      # Runs last so every record the pipeline emits is tagged.
       transform/openpipeline_source_logs:
         log_statements:
           - context: log
@@ -284,8 +282,8 @@ data:
 
       # Phase 3: K8s Event watch records → KUBERNETES_EVENT Davis event attrs via OTTL.
       # Watch mode: body = {type, object: <Event>}. All statements gate on k8s.resource.name
-      # == "events" and body["type"] != "DELETED". dtk8seventsprocessor (below) then
-      # applies throttle and passes records through; pod records are routed to OOM fan-out.
+      # == "events" and body["type"] != "DELETED". filter/k8sevents and
+      # log_dedup/k8sevents (below) then drop unmapped records and batch repeats.
       transform/k8sevents:
         log_statements:
           - context: resource
@@ -316,14 +314,26 @@ data:
               - set(attributes["event.start"], body["object"]["lastTimestamp"]) where attributes["k8s.resource.name"] == "events" and body["type"] != "DELETED" and body["object"]["lastTimestamp"] != nil
               - set(attributes["event.end"], body["object"]["lastTimestamp"]) where attributes["k8s.resource.name"] == "events" and body["type"] != "DELETED" and body["object"]["lastTimestamp"] != nil
 
-      # Phase 3: throttles KUBERNETES_EVENT records (mapped by transform/k8sevents) and
-      # fans out OOM-kill Pod MODIFIED watch events → KUBERNETES_INFERRED_EVENT.
-      # UID dedup dropped (Davis deduplicates events natively).
-      dtk8seventsprocessor:
-        cluster_name: "${env:K8S_CLUSTER_NAME}"
-        cluster_uid: "${env:K8S_CLUSTER_UID}"
-        max_events_per_entity_per_hour: 1000
-        max_events_per_cluster_per_hour: 10000
+      # Drops every record transform/k8sevents did not map, i.e. DELETED watch
+      # records. Without it they would be exported as raw logs.
+      filter/k8sevents:
+        log_conditions:
+          - log.attributes["event.provider"] != "KUBERNETES_EVENT"
+
+      # Batches repeats of the same event: within each 5m interval, one record per
+      # (namespace, involved object, reason) is kept (the first one) and gets
+      # log_count, first_observed_timestamp and last_observed_timestamp. Replaces
+      # the hourly throttle of the former dtk8seventsprocessor; there is no
+      # cluster-wide cap any more. include_fields only selects the dedup key, the
+      # kept record is not modified.
+      log_dedup/k8sevents:
+        interval: 5m
+        conditions:
+          - log.attributes["event.provider"] == "KUBERNETES_EVENT"
+        include_fields:
+          - attributes.k8s\.namespace\.name
+          - attributes.dt\.kubernetes\.event\.involved_object\.name
+          - attributes.dt\.kubernetes\.event\.reason
 
     connectors:
       # Phase G: MetricsToLogs connector — evaluates anomaly-detection rules
@@ -406,10 +416,10 @@ data:
           exporters: [otlphttp/logs, debug]
 
         # Events pipeline: transform/k8sevents maps K8s Event objects → KUBERNETES_EVENT attrs;
-        # dtk8seventsprocessor applies per-entity/cluster throttle and fans out OOM kills.
+        # filter/k8sevents drops unmapped records; log_dedup/k8sevents batches repeats.
         logs/events:
           receivers: [k8s_objects/events]
-          processors: [memory_limiter, transform/k8sevents, dtk8seventsprocessor, transform/openpipeline_source_logs, batch]
+          processors: [memory_limiter, transform/k8sevents, filter/k8sevents, log_dedup/k8sevents, transform/openpipeline_source_logs, batch]
           exporters: [otlphttp/logs, debug]
 
         # Phase G alerting pipeline — KUBERNETES_ANOMALY_DETECTION events from connector.

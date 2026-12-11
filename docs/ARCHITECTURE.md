@@ -47,7 +47,7 @@ flowchart TB
 
             P1["transform/workload_dims"]
             P2["filter/container_entities → transform/entity_events →<br/>groupbyattrs/pod → k8sattributes → transform/entity_workload →<br/>transform/openpipeline_source_logs<br/>(OTel entity events)"]
-            P3["transform/k8sevents → dtk8seventsprocessor →<br/>transform/openpipeline_source_logs"]
+            P3["transform/k8sevents → filter/k8sevents →<br/>log_dedup/k8sevents → transform/openpipeline_source_logs"]
         end
 
         subgraph DS["dt-otelcol-agent (DaemonSet)"]

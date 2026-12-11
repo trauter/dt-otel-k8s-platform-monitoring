@@ -3,6 +3,7 @@
 This page covers the custom OTel processors this collector shipped, alongside
 the custom connector `alertingengine` (see the README): what each one adds or
 added, what is lost without it, and the stock alternatives checked so far.
+`dtk8seventsprocessor` has been replaced by stock components (section 2).
 `dtk8stopology` has been replaced by OTel entity events from stock components
 (section 1).
 
@@ -13,7 +14,7 @@ added, what is lost without it, and the stock alternatives checked so far.
 | Processor | Pipeline | Adds | Lost without it | Stock alternative |
 |---|---|---|---|---|
 | ~~`dtk8stopology`~~ (removed in 1.4.0) | `logs/topology` | One CONTAINER record per container, with image | Init-container nodes; spec image string for digest-referenced images | **In use:** `k8s_cluster` container entity events in `logs/entities` |
-| `dtk8seventsprocessor` | `logs/events` | Event throttle; OOM-kill events | Cap on K8s event volume; all OOM-kill events | `log_dedup` for events; OOM metric + DT-side alert |
+| ~~`dtk8seventsprocessor`~~ (removed) | `logs/events` | Event throttle; OOM-kill events | Cluster-wide event cap; OOM-kill events (dropped on purpose) | **In use:** `filter/k8sevents` + `log_dedup/k8sevents` |
 
 ---
 
@@ -59,45 +60,42 @@ gaps for init containers and digest images.
 
 ---
 
-## 2. `dtk8seventsprocessor` (`logs/events` pipeline)
+## 2. `dtk8seventsprocessor` (removed): replaced by `filter` + `log_dedup`
 
-**What it does:**
+**What it did:**
 
-1. **Throttle.** Drops `KUBERNETES_EVENT` records above 1000 per hour per
+1. **Throttle.** Dropped `KUBERNETES_EVENT` records above 1000 per hour per
    (namespace, involved object, reason), and above 10000 per hour per cluster.
-2. **OOM kills.** On each Pod `MODIFIED` watch record, emits a
+2. **OOM kills.** On each Pod `MODIFIED` watch record, emitted a
    `KUBERNETES_INFERRED_EVENT` ("Container OOM killed") for every container
-   whose `lastState.terminated.reason == "OOMKilled"`.
+   whose `lastState.terminated.reason == "OOMKilled"`. It never deduplicated:
+   `lastState` stays `OOMKilled` until the next termination, so every later pod
+   update re-sent the event (14 events for 5 OOM kills on a test cluster).
+3. **Implicitly,** it dropped every record that was neither a mapped K8s Event
+   nor a pod, such as `DELETED` watch records.
 
-**Known issue:** OOM events are not deduplicated. `lastState` stays
-`OOMKilled` until the container terminates again, so every later update to
-that pod (readiness flips, other containers restarting) emits the event again.
-OOM events also bypass the throttle.
+**What replaces it** (`logs/events` pipeline):
 
-**Why not stock OTTL:** the throttle needs counters that persist across
-batches. The OOM fan-out needs a loop over `containerStatuses[]` and emits new
-records. OTTL can do neither.
+- `filter/k8sevents` drops every record without
+  `event.provider == "KUBERNETES_EVENT"`, i.e. what `transform/k8sevents` did
+  not map. This keeps the implicit drop from point 3.
+- `log_dedup/k8sevents` batches repeats instead of throttling them (below).
+- **OOM-kill events are dropped on purpose.** They are not needed. The `pods`
+  watch in `k8s_objects/events` existed only for them and is gone too.
 
-**Lost without it:**
+### `log_dedup/k8sevents`
 
-- *Throttle:* event storms pass uncapped. Events still flow, because
-  `transform/k8sevents` does all the field mapping.
-- *OOM:* all OOM-kill events. Kubernetes records a container OOM kill only in
-  pod status, not as an Event.
-
-### Stock alternative: batch events with `log_dedup`
-
-The `log_dedup` processor (contrib, alpha for logs, included in
-`otelcol-contrib`, not yet in `builder-config.yaml`) collapses matching records
-within an interval into one record. That record gets `log_count`,
-`first_observed_timestamp` and `last_observed_timestamp` attributes.
+`log_dedup` (contrib, alpha for logs, also in `otelcol-contrib`) collapses
+matching records within an interval into one record. That record gets
+`log_count`, `first_observed_timestamp` and `last_observed_timestamp`
+attributes.
 
 ```yaml
 log_dedup/k8sevents:
   interval: 5m
   conditions:
     - log.attributes["event.provider"] == "KUBERNETES_EVENT"
-  include_fields:   # dedup key = the throttle's key
+  include_fields:   # dedup key = the old throttle's key
     - attributes.k8s\.namespace\.name
     - attributes.dt\.kubernetes\.event\.involved_object\.name
     - attributes.dt\.kubernetes\.event\.reason
@@ -105,36 +103,39 @@ log_dedup/k8sevents:
 
 Behaviour (read from the v0.153.0 source):
 
-- Records that match no condition pass through unchanged, so the pod records
-  used for OOM detection are unaffected.
+- Records that match no condition pass through unchanged.
 - `include_fields` only sets the dedup key; the kept record is not modified.
   Resource attributes and scope are part of the key as well.
 - The **first** record of each interval is kept; later ones only increase
   `log_count`. `dt.kubernetes.event.count` and `.last_seen` therefore show the
   first update in the interval, not the last.
 - Each key emits at most one record per interval: 12 per hour at `5m`, against
-  1000 per hour from the throttle today.
+  up to 1000 per hour from the old throttle.
 
-Differences from the custom throttle: there is no cluster-wide cap (a storm
-across many distinct objects still emits one record per object per interval),
-records are delayed by up to one interval, and the processor is alpha.
+Differences from the old throttle: there is no cluster-wide cap (a storm across
+many distinct objects still emits one record per object per interval), records
+are delayed by up to one interval, and the processor is alpha.
 
-### Stock alternative: OOM kills
+The collector's `KUBERNETES_EVENT` records land in **`logs`**
+(`logs:k8s-otel-logs`). The `KUBERNETES_EVENT` records in the `events` table come
+from Dynatrace's own Kubernetes monitoring (`dt.openpipeline.source ==
+"kubernetes_event"`), not from this collector. Because the dedup flushes on its
+interval, a record's `timestamp` is the flush time; `first_observed_timestamp`
+and `event.start` carry when it happened.
 
-| Option | How | Status |
-|---|---|---|
-| `k8s_cluster` last terminated reason | Enable the resource attribute `k8s.container.status.last_terminated_reason`; alert in DT when `k8s.container.restarts` rises with reason `OOMKilled` | Attribute exists in receiver v0.153.0 (disabled by default); not tried |
-| cAdvisor OOM counter | Add `container_oom_events_total` to the `prometheus/cadvisor` keep regex (DaemonSet); `cumulativetodelta` is already in that pipeline; alert in DT on `> 0` | Exposed by the kubelet on GKE 1.36 (checked). Not verified that a real OOM kill shows up: the killed container's cgroup is replaced, so its series may vanish before the increment is scraped |
-| OTTL on pod watch records | Match `OOMKilled` in `String(...containerStatuses)` and tag the record | Not recommended: one event per pod with no container name, and it re-fires like the custom processor |
+Measured on kind (2026-12-11, crash-looping test pod): 49 event updates in
+10 minutes arrived as 10 records, e.g. one BackOff record with
+`log_count = 13` per interval.
 
-Caveat for the `k8s_cluster` option: a resource attribute becomes a metric
-dimension. The first OOM therefore opens a new series (`reason = OOMKilled`)
-whose restart count is already raised. An alert that looks only at the increase
-within one series misses that first OOM. It must compare restarts per container
-across reasons, or fire when an `OOMKilled` series appears.
+### If OOM-kill signals are wanted again
 
-Both metric options yield a Davis event from a DT-side alert, not a
-`KUBERNETES_INFERRED_EVENT` log record from the collector.
+Tested on GKE 1.36 with a pod that OOM-killed itself 6 times (2026-12-11):
+
+| Option | Result |
+|---|---|
+| `k8s_cluster` resource attribute `k8s.container.status.last_terminated_reason` (disabled by default) | **Works.** Empty until the first kill, then `OOMKilled`, while `k8s.container.restarts` rises. `container.id` is also a dimension, so every restart starts a new series: a DT-side alert must aggregate per container (pod UID + container name) and must not gap-fill the `OOMKilled` series with 0, or data gaps look like kills. |
+| cAdvisor `container_oom_events_total` (via `prometheus/cadvisor`) | **Does not work.** Stayed 0 on every series, per container and per pod. |
+| OTTL on pod watch records | **Not recommended.** No loop over `containerStatuses[]`, so one event per pod without a container name, and it re-fires like the old processor. |
 
 ---
 
@@ -146,9 +147,9 @@ Both metric options yield a Davis event from a DT-side alert, not a
 | Pod → top-level workload edges (RS→Deployment, Job→CronJob) | ✅ `k8sattributes` | ✅ same |
 | Container nodes with image and edges | ✅ `k8s_cluster` entity events, minus init containers | ✅ same (`dtk8stopology` removed) |
 | Workload dims during `k8sattributes` warm-up | ⚠️ gap until the next change or 15 m pull | ⚠️ same (cache removed with `dtk8stopology`) |
-| K8s Events → `KUBERNETES_EVENT` Davis records | ✅ `transform/k8sevents` | ✅ same |
-| Event volume cap | ⚠️ `log_dedup` per key, no cluster cap | ✅ per entity + per cluster |
-| OOM-kill events | ❌ (metric + DT-side alert possible) | ✅ (re-fires, see known issue) |
+| K8s Events → `KUBERNETES_EVENT` Davis records | ✅ `transform/k8sevents` + `filter/k8sevents` | ✅ same |
+| Event volume cap | ✅ `log_dedup` per key, no cluster cap | ✅ same (`dtk8seventsprocessor` removed) |
+| OOM-kill events | ❌ dropped on purpose (see section 2 if wanted again) | ❌ same |
 
 ---
 
