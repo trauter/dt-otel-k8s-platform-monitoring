@@ -1,6 +1,6 @@
 # dt-otelcol-k8s
 
-A custom OpenTelemetry Collector distribution for Kubernetes observability on Dynatrace. It ships cluster-scoped metrics, topology (Smartscape entities + edges), Kubernetes events, **and host-level metrics + journald logs** to a Dynatrace environment using stock OTel components supplemented by two thin custom processors.
+A custom OpenTelemetry Collector distribution for Kubernetes observability on Dynatrace. It ships cluster-scoped metrics, topology (Smartscape entities + edges), Kubernetes events, **and host-level metrics + journald logs** to a Dynatrace environment using stock OTel components supplemented by a few thin custom components (see Components).
 
 ## Two deployment tiers
 
@@ -8,7 +8,7 @@ A custom OpenTelemetry Collector distribution for Kubernetes observability on Dy
 |---|---|---|
 | Cluster / namespace / node / workload / pod / service entities + edges | ✅ | ✅ |
 | Pod → top-level workload resolution (RS→Deployment, Job→CronJob) | ✅ | ✅ |
-| Container entities (minimal node) | ✅ | ✅ + `k8s.container.image` |
+| Container entities with image (no init containers) | ✅ | ✅ |
 | K8s Events → `KUBERNETES_EVENT` Davis records, repeats batched per 5 min (`log_dedup`) | ✅ | ✅ |
 | K8s anomaly detection → Davis events | ✅ alertingengine connector | ✅ same |
 | OTel Host Monitoring (`dt.entity.otel:host` + `:process` + journald logs) | ✅ | ✅ |
@@ -19,7 +19,6 @@ The stock-only path is a shippable product; the DT processors are optional addit
 
 | Component | Type | Purpose |
 |---|---|---|
-| `dtk8stopology` | custom processor | Fan out one K8S_POD topology record into N CONTAINER records with `k8s.container.image` |
 | `alertingengine` | custom connector | Metric anomaly detection → Davis events (`KUBERNETES_ANOMALY_DETECTION`) |
 
 See [docs/CUSTOM_PROCESSORS.md](docs/CUSTOM_PROCESSORS.md) for full rationale.
@@ -118,9 +117,6 @@ the generic OTLP endpoint.
 ## Testing
 
 ```sh
-# Unit tests for custom processors
-go test ./processor/dtk8stopology/...
-
 # Compatibility checks (requires dtctl and a live cluster)
 make smoke-test
 ```

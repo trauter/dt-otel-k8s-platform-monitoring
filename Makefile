@@ -100,9 +100,9 @@ smoke-test:
 	    'fetch metric.series, from:now()-10m | filter startsWith(metric.key, "k8s.") | summarize cnt=count(), by:{metric.key} | sort cnt desc | limit 5' \
 	    --context $(DT_CONTEXT) --plain
 	@echo ""
-	@echo "--- Smoke test 2: topology event log (KUBERNETES_OTEL_TOPO_SMOKE) ---"
+	@echo "--- Smoke test 2: topology entity events (entity.type), routed to logs:k8s-otel-logs ---"
 	dtctl query \
-	    'fetch logs, from:now()-10m | filter event.provider == "KUBERNETES_OTEL_TOPO_SMOKE" | fields timestamp, k8s.namespace.name, event.provider | limit 5' \
+	    'fetch logs, from:now()-10m | filter isNotNull(entity.type) | summarize cnt=count(), by:{entity.type, dt.openpipeline.pipelines}' \
 	    --context $(DT_CONTEXT) --plain
 
 ## Tear down the kind cluster entirely
