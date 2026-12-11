@@ -1,3 +1,4 @@
+# Generated from config/host.yaml by `make configmaps`. Do not edit: change the source and regenerate.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -16,7 +17,7 @@ data:
     #
     # Reference: https://github.com/Dynatrace/dynatrace-otel-collector/blob/main/config_examples/host-metrics.yaml
     # Adapted for Kubernetes per https://docs.dynatrace.com/docs/ingest-from/opentelemetry/collector/use-cases/host-monitoring#kubernetes-considerations
-    
+
     receivers:
       journald:
         # GKE Container-Optimized OS keeps persistent journals under /var/log/journal
@@ -38,7 +39,7 @@ data:
             from: body.MESSAGE
             to: body.message
             if: 'body.MESSAGE != nil'
-    
+
       hostmetrics/10s:
         collection_interval: 10s
         root_path: /hostfs
@@ -63,7 +64,7 @@ data:
                 enabled: false
               system.cpu.load_average.15m:
                 enabled: false
-    
+
       hostmetrics/5m:
         collection_interval: 5m
         root_path: /hostfs
@@ -147,7 +148,7 @@ data:
                 enabled: true
               process.disk.io:
                 enabled: true
-    
+
       hostmetrics/1h:
         collection_interval: 1h
         root_path: /hostfs
@@ -170,18 +171,18 @@ data:
             metrics:
               system.uptime:
                 enabled: true
-    
+
     processors:
       memory_limiter:
         limit_mib: 256
         spike_limit_mib: 64
         check_interval: 5s
-    
+
       filter:
         metrics:
           datapoint:
             - metric.name == "system.cpu.utilization" and attributes["state"] == "idle"
-    
+
       resourcedetection:
         detectors: ["system"]
         system:
@@ -220,7 +221,7 @@ data:
               enabled: true
             os.build.id:
               enabled: true
-    
+
       transform:
         error_mode: ignore
         metric_statements:
@@ -264,18 +265,18 @@ data:
             statements:
               # Average remaining datapoints (one per core) into a single host-level value.
               - aggregate_on_attributes("mean") where metric.name == "system.cpu.utilization"
-    
+
       filter/delete-metrics:
         metric_conditions:
           - resource.attributes["low-memory-process"] != nil
-    
+
       cumulativetodelta:
         max_staleness: 25h
-    
+
       batch:
         timeout: 10s
         send_batch_size: 1000
-    
+
     exporters:
       otlphttp:
         endpoint: "${env:DT_ENDPOINT}"
@@ -286,17 +287,17 @@ data:
             min_size: 3000
             max_size: 3000
             flush_timeout: 60s
-    
+
       # Logs require a platform token with logs.ingest scope; the metrics API token
       # cannot ingest logs. See docs/TOKEN_WORKAROUND.md.
       otlphttp/logs:
         endpoint: "${env:DT_ENDPOINT}"
         headers:
           Authorization: "Api-Token ${env:DT_PLATFORM_TOKEN}"
-    
+
       debug:
         verbosity: basic
-    
+
     service:
       pipelines:
         metrics:

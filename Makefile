@@ -25,7 +25,17 @@ ENVSUBST_VARS = $${COLLECTOR_IMAGE} $${HOST_COLLECTOR_IMAGE} $${IMAGE_PULL_POLIC
 
 export COLLECTOR_IMAGE HOST_COLLECTOR_IMAGE IMAGE_PULL_POLICY K8S_CLUSTER_NAME K8S_CLUSTER_UID DT_ENDPOINT
 
-.PHONY: all build docker-build docker-build-host kind-cluster kind-load deploy deploy-kind create-secret undeploy undeploy-kind smoke-test clean extension-certs extension-pack extension-sign extension-trust-ca extension-upload
+# The collector ConfigMaps in deploy/k8s/ are generated from config/*.yaml so the
+# deployed config cannot drift from the source. Edit config/, then `make configmaps`.
+# $(call gen-configmap,<configmap name>,<source file>) writes the manifest to stdout;
+# non-empty lines are indented into the block scalar, empty lines stay empty.
+define gen-configmap
+{ printf '# Generated from %s by `make configmaps`. Do not edit: change the source and regenerate.\n' '$(2)'; \
+  printf 'apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: %s\n  namespace: dt-otelcol\ndata:\n  %s: |\n' '$(1)' '$(notdir $(2))'; \
+  sed 's/^./    &/' '$(2)'; }
+endef
+
+.PHONY: all build docker-build docker-build-host kind-cluster kind-load configmaps deploy deploy-kind create-secret undeploy undeploy-kind smoke-test clean extension-certs extension-pack extension-sign extension-trust-ca extension-upload
 
 all: build
 
@@ -61,8 +71,14 @@ create-secret:
 	    --dry-run=client -o yaml | \
 	kubectl $(KUBECTL_FLAGS) apply -f -
 
+## Regenerate deploy/k8s/configmap*.yaml from config/*.yaml
+configmaps:
+	@$(call gen-configmap,dt-otelcol-config,config/deployment.yaml) > deploy/k8s/configmap.yaml
+	@$(call gen-configmap,dt-otelcol-daemonset-config,config/daemonset.yaml) > deploy/k8s/configmap-daemonset.yaml
+	@$(call gen-configmap,dt-otelcol-host-config,config/host.yaml) > deploy/k8s/configmap-host.yaml
+
 ## Deploy to the current kubectl context — set env vars first (see deploy/k8s/env.example)
-deploy:
+deploy: configmaps
 	@test -n "$(K8S_CLUSTER_NAME)" || (echo "ERROR: K8S_CLUSTER_NAME is not set (see deploy/k8s/env.example)" && exit 1)
 	@test -n "$(K8S_CLUSTER_UID)"  || (echo "ERROR: K8S_CLUSTER_UID is not set  (see deploy/k8s/env.example)" && exit 1)
 	@test -n "$(DT_ENDPOINT)"      || (echo "ERROR: DT_ENDPOINT is not set       (see deploy/k8s/env.example)" && exit 1)
