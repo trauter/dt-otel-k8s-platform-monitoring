@@ -10,9 +10,8 @@ receivers:
         enabled: true
       k8s.pod.network.errors:
         enabled: true
-      # Monotonic cumulative sum — DT rejects it; disable at source.
-      k8s.node.cpu.time:
-        enabled: false
+    # The *.cpu.time counters (node, pod, container) are cumulative monotonic
+    # sums; cumulativetodelta in the metrics pipeline converts them so DT accepts them.
     extra_metadata_labels:
       - k8s.volume.type
 

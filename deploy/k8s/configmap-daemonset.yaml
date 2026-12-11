@@ -1,3 +1,4 @@
+# Generated from config/daemonset.yaml by `make configmaps`. Do not edit: change the source and regenerate.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -17,10 +18,11 @@ data:
             enabled: true
           k8s.pod.network.errors:
             enabled: true
+        # The *.cpu.time counters (node, pod, container) are cumulative monotonic
+        # sums; cumulativetodelta in the metrics pipeline converts them so DT accepts them.
         extra_metadata_labels:
-          - container.id
           - k8s.volume.type
-    
+
       # Scrapes kubelet's cAdvisor endpoint for CPU throttling metrics not
       # available via the stats/summary API used by kubeletstats.
       prometheus/cadvisor:
@@ -49,13 +51,13 @@ data:
                 # suffix and therefore arrive as Sum[monotonic]; the cumulativetodelta
                 # processor in the metrics/cadvisor pipeline converts them to delta,
                 # which Dynatrace accepts. See that processor for the full reasoning.
-    
+
     processors:
       memory_limiter:
         limit_mib: 256
         spike_limit_mib: 64
         check_interval: 5s
-    
+
       # Enriches kubeletstats metrics with pod/workload metadata from K8s API.
       k8sattributes:
         auth_type: serviceAccount
@@ -84,7 +86,7 @@ data:
                 name: k8s.pod.name
               - from: resource_attribute
                 name: k8s.namespace.name
-    
+
       # kubeletstats reports static pods (e.g. kube-proxy) under the kubelet's internal
       # UID — the 32-hex config hash — not the API UID. Smartscape pod/container IDs
       # hash k8s.pod.uid, so those data points would point at entities that don't exist.
@@ -93,7 +95,7 @@ data:
           - context: resource
             statements:
               - delete_key(attributes, "k8s.pod.uid") where attributes["k8s.pod.uid"] != nil and IsMatch(attributes["k8s.pod.uid"], "^[0-9a-f]{32}$")
-    
+
       transform/workload_dims:
         metric_statements:
           - context: resource
@@ -112,7 +114,7 @@ data:
               - set(attributes["k8s.workload.kind"], "job") where attributes["k8s.job.name"] != nil and attributes["k8s.workload.kind"] == nil
               - set(attributes["k8s.workload.name"], attributes["k8s.replicaset.name"]) where attributes["k8s.replicaset.name"] != nil and attributes["k8s.workload.name"] == nil
               - set(attributes["k8s.workload.kind"], "replicaset") where attributes["k8s.replicaset.name"] != nil and attributes["k8s.workload.kind"] == nil
-    
+
       # Normalises cAdvisor Prometheus label names to OTel k8s.* semantic
       # conventions and renames metrics to dot-separated keys.
       transform/cadvisor:
@@ -145,7 +147,7 @@ data:
               - set(name, "container.cpu.cfs.throttled.periods") where name == "container_cpu_cfs_throttled_periods_total"
               - set(name, "container.cpu.cfs.periods")           where name == "container_cpu_cfs_periods_total"
               - set(name, "container.cpu.usage.cadvisor")        where name == "container_cpu_usage_seconds_total"
-    
+
       # Dynatrace's OTLP metrics endpoint silently drops Sum[monotonic] (cumulative
       # counter) metrics: no error is raised anywhere, the data simply never lands in
       # Grail. Converting them to delta temporality makes them ingestible.
@@ -185,16 +187,16 @@ data:
       batch:
         timeout: 10s
         send_batch_size: 1000
-    
+
     exporters:
       otlphttp:
-        endpoint: "${DT_ENDPOINT}"
+        endpoint: "${env:DT_ENDPOINT}"
         headers:
           Authorization: "Api-Token ${env:DT_API_TOKEN}"
-    
+
       debug:
         verbosity: basic
-    
+
     service:
       pipelines:
         metrics/kubeletstats:
